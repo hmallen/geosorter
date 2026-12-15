@@ -142,7 +142,7 @@ wheels = [
 
 [[package]]
 name = "geosorter"
-version = "0.2.2"
+version = "0.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
@@ -180,7 +180,7 @@ requires-dist = [
     { name = "timezonefinder", specifier = ">=6.5" },
     { name = "tomlkit", specifier = ">=0.13" },
     { name = "tzdata" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.36" },
 ]
 
 [package.metadata.requires-dev]

@@ -1,28 +1,34 @@
 # GeoSorter Windows preview: third-party software
 
-GeoSorter is MIT licensed. Bundled executables are separate programs and retain
-their own licenses; GeoSorter does not change or relicense them.
+The GeoSorter application is MIT licensed. Bundled programs retain their own
+licenses. GeoSorter invokes the media tools as separate processes.
 
 - Python: Python Software Foundation License. https://www.python.org/psf/license/
 - ExifTool 13.59 by Phil Harvey: same terms as Perl (Artistic License or GPL).
   The full upstream Windows distribution is retained, including Perl, notices,
   and supporting files. The matching source archive accompanies release builds.
   https://exiftool.org/ and https://exiftool.org/install.html
-- FFmpeg 9.0.1 essentials, built by Gyan Doshi: GPLv3; includes libx264 and other
-  libraries listed in the upstream build documentation. The original license,
-  README, and documentation are retained with the tools.
-  https://www.gyan.dev/ffmpeg/builds/ and https://ffmpeg.org/legal.html
-  FFmpeg source revision: https://github.com/FFmpeg/FFmpeg/tree/bf1b838f2a
+- FFmpeg and FFprobe 9.0.1-geosorter are distributed under the GNU General
+  Public License, version 3 or later, without warranty. You can modify,
+  replace and redistribute them under those terms. See
+  `_internal/tools/ffmpeg/LICENSE`, `README.txt` and `notices/`.
+  This build links VideoLAN x264 and zlib and includes the MIT-licensed
+  nv-codec-headers interfaces. It uses FFmpeg's native AAC encoder. NVIDIA
+  drivers are optional and supplied separately.
+- The matching **GeoSorter-FFmpeg-9.0.1-source.zip** is provided alongside
+  the installer and ZIP on the [same release page](https://github.com/hmallen/geosorter/releases).
+  It includes all four upstream archives, licensing notices, build scripts,
+  configuration and replacement instructions. Use `SHA256SUMS.txt` from
+  that release to verify the download. This package covers only the
+  `9.0.1-geosorter` binaries. See [FFmpeg licensing](https://ffmpeg.org/legal.html)
+  and the [GNU GPL v3](https://opensource.org/license/gpl-3.0).
 - Python dependency license texts are collected in `third-party/python` by the
-  release builder; exact installed versions are in the release manifest.
+  release builder. Exact installed versions are in the release manifest.
 - Frontend dependency license texts are collected in `third-party/frontend`.
 
-The release builder generates internal preview candidates. Before distributing
-the FFmpeg-containing candidate, provide the complete corresponding source and
-build materials for the chosen FFmpeg build and its GPL components alongside
-the download. A link to FFmpeg alone does not cover its statically linked libraries.
-Record this verification together with clean-machine acceptance in the release
-checklist. Draft CI releases are not public distribution approval.
+For an internal test candidate, keep the matching source ZIP with the test
+build. Public distribution requires the [acceptance record](https://github.com/hmallen/geosorter/blob/main/docs/windows-preview-release.md#release-acceptance-record)
+for the exact installer, application ZIP and source archives.
 
 Optional Hugin and untrunc are installed separately at the user's request from
 their upstream projects and retain their accompanying license files.

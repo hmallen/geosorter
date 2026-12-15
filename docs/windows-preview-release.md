@@ -19,6 +19,15 @@ The app stays running when the browser closes. Quit waits for active jobs; no
 media operation is forcibly terminated. Relaunching opens the existing instance.
 Application updates are installed manually from the releases page.
 
+### Media protection in the 0.2.3 source candidate
+
+This candidate upgrades the catalog from version 7 to 8. Keep the old catalog
+backup and configuration together. If reverting to 0.2.2, restore that backup
+with both versions closed. Review any media changes made since the backup first.
+See [import recovery](../README.md#recovering-an-interrupted-import) and the
+[local validation record](windows-preview-validation-0.2.3.md) for the behavior,
+test coverage and remaining release checks.
+
 ### Detailed-place installation status in 0.2.2
 
 Extras now shows **Detailed places are installed and ready to use** and a disabled
@@ -57,9 +66,35 @@ store. Do not turn off certificate verification to work around the error.
 
 ## Developer commands
 
+Prepare the media tools first. From the repository root on Linux x86-64 with
+Python 3.10+ and a local Docker engine, run the source builder below. It needs
+an empty output directory. The [recipe](../packaging/ffmpeg/README.md)
+documents the offline rebuild and [review](ffmpeg-redistribution.md) records
+the expected hashes. The Windows workflow performs both builds automatically.
+
+```sh
+python3 packaging/ffmpeg/build.py
+cd output/release-build/ffmpeg
+sha256sum -c SHA256SUMS.txt
+```
+
+Copy **both** ZIPs unchanged to `output/release-build/ffmpeg/` in the
+Windows checkout. From PowerShell in the repository, a local WSL Ubuntu
+installation with Docker can write them there directly with
+`wsl.exe -d Ubuntu -- python3 packaging/ffmpeg/build.py`. The builder
+rejects a missing or changed archive. Keep the pinned pair together. For
+a dependency change, review the entire new recipe and its licenses, rebuild
+from the source ZIP and compare before updating the [pins](../packaging/dependencies.json).
+
+On Windows x64 with standard CPython 3.13 and Node.js 24, use a clean
+checkout and fresh output folders for a release build.
+
 ```powershell
-uv sync --group release
-npm --prefix frontend ci
+uv sync --locked --group release --python 3.13
+uv run --frozen --group release python packaging/build_release.py --prepare-tools-only
+$tools = Join-Path $PWD 'output/release-build/tools'
+$env:PATH = "$tools/exiftool;$tools/ffmpeg/bin;$env:PATH"
+npm --prefix frontend ci --ignore-scripts
 npm --prefix frontend run build
 uv run geosorter desktop
 uv run geosorter desktop --config C:\path\to\geosorter.toml
@@ -122,28 +157,90 @@ catalog; restoration is manual using the saved backup after closing GeoSorter.
 
 ## Release acceptance record
 
-CI creates **draft candidates**, not approved public releases. Fill in evidence for
-each row against the exact SHA-256 of the candidate being distributed.
-The [2026-09-09 validation record](windows-preview-validation.md) records local
-results and the remaining acceptance work for the current candidate.
+The workflow creates a draft. Each review applies to the exact installer,
+ZIP, manifest, FFmpeg build information and upstream source archives in a
+single build. A rebuild requires a new review. See the [current FFmpeg
+review and test results](ffmpeg-redistribution.md), the [earlier 0.2.3
+rehearsal](windows-preview-validation-0.2.3.md) and the [historical 0.2.0
+record](windows-preview-validation.md). Earlier results do not certify a new build.
 
-| Scenario | Required evidence | Initial status |
-| --- | --- | --- |
-| Developer tests | Backend, frontend, lint, build results | PASS; one existing lint warning |
-| Bundled dependency smoke | Restricted-PATH executable output | PASS on developer host |
-| Clean Windows 11 standard user | No Python, Node, ExifTool, FFmpeg; install/setup/import/play/quit/reopen | NOT RUN |
-| ZIP on clean Windows 11 | Extract entire folder; same workflow and data retention | NOT RUN |
-| Existing-version upgrade | Preserve config, catalog, markers, media; test backup/migration failures | NOT RUN |
-| Installer with app running | Refuse binary replacement; let current work finish | PASS on developer host |
-| Uninstall/reinstall | Preserve user data and library | PASS on developer host; clean-machine repeat required |
-| Native dialogs / tray | Browse cancellation, Unicode, mapped drives, relaunch and quit | PARTIAL; packaged startup/relaunch/quit passed; manual dialogs/tray pending |
-| Playback | H.264, HEVC proxy without NVIDIA, seek, fullscreen, maps offline | PARTIAL; synthetic photo and offline maps passed; packaged video matrix pending |
-| Corresponding-source distribution | Exact FFmpeg/library sources, patches, build scripts, notices available alongside candidate | PENDING |
+### Build and test a draft
 
-The third-party notice and FFmpeg source revision are not substitutes for complete
-corresponding source for all statically linked GPL components. Obtain and validate
-those upstream build materials before distributing an FFmpeg-containing candidate.
-Do not mark this row passed based only on an upstream homepage link.
+Start with a clean checkout. Use a fresh `output/releases` folder for a new
+version and retain older packages separately. The builder generates
+`acceptance-template.json` alongside `SHA256SUMS.txt`. Verify the draft with
 
-The first release is unsigned for the agreed small tester group. Public code
-signing, automatic updates, and arbitrary existing-library indexing are deferred.
+```powershell
+$revision = git rev-parse HEAD
+uv run --frozen python packaging/release_evidence.py output/releases --candidate-only --commit $revision
+```
+
+The Windows workflow also runs the following check against a trusted checkout of
+[GeoSorter v0.2.2](https://github.com/hmallen/geosorter/commit/a081c930a16f0898f5b357d5c86658baefe3077b).
+For a local run set `$previous` to that checkout's root. The script uses the old
+source to create a disposable catalog, then launches the extracted ZIP twice
+with only Windows System32 on the app's PATH. It checks the backup, annotation
+retention, import, tracks, H.264 and HEVC requests, byte ranges, quitting after
+canceled video requests, reopening and undo.
+
+```powershell
+$tools = Join-Path $PWD 'output/release-build/tools'
+$env:PATH = "$tools/exiftool;$tools/ffmpeg/bin;$env:PATH"
+uv run --frozen python packaging/check_windows_bundle.py output/releases --previous $previous
+```
+
+### Prepare Windows 11 acceptance
+
+The workflow uploads `GeoSorter-Windows11-QA` separately from release
+assets. To create the kit for a clean build locally, use
+
+```powershell
+uv run --frozen python packaging/make_windows_test_kit.py output/releases --commit $revision
+```
+
+Keep the ZIP in `output/desktop-qa/` with its `.zip.sha256` file. It contains
+the exact candidate, helper script, [test instructions](../packaging/windows-test-kit/README.md)
+and five disposable files. Restore a fresh Windows 11 snapshot before each
+installer, ZIP and upgrade test. A separately held baseline is required for
+the upgrade. The kit excludes the old release. For an internal practice run
+from a modified tree, omit `--commit`. Such kits are labeled `rehearsal` and
+cannot support distribution approval.
+
+### Review before sharing
+
+Copy `acceptance-template.json` outside the draft folder. For each row below,
+record `status` as `PASS` only after the check succeeds. Fill in `reviewer`
+and `evidence` with the tester and a result or a reference to retained evidence.
+Keep the shipped manifest and blank template unchanged.
+
+| Scenario | Required evidence for the exact builds |
+| --- | --- |
+| Clean Windows 11 standard user | Without Python, Node, ExifTool or FFmpeg installed, install, set up, import, play, quit and reopen. |
+| ZIP on clean Windows 11 | Extract the entire ZIP and repeat the same workflow, checking data retention. |
+| Existing-version upgrade | Preserve configuration, media, catalog, favorites and markers. Check backup and migration failure handling. |
+| Installer with app running | Confirm installation refuses binary replacement and active work finishes. |
+| Uninstall and reinstall | Confirm the user data and library are unchanged. |
+| Native dialogs and tray | Test cancellation, Unicode paths, mapped drives, relaunch and quit. |
+| Playback | Check H.264, CPU-only HEVC proxy, seeking, fullscreen and offline browsing in the browser. |
+| Corresponding source | Review matching upstream source, linked libraries, patches, build scripts and notices against the actual binary archive. |
+
+Review the [FFmpeg evidence](ffmpeg-redistribution.md) against the exact
+candidate. The [verifier](../packaging/release_evidence.py) checks the
+source archive, dependency inventory, scripts, configure flags and every
+bundled FFmpeg file. It also checks the separate ExifTool source archive.
+Retain a rebuild log and compare both ZIPs to the reviewed digests. Verify
+the installer contents after installation with the Windows kit. Leave every
+unverified row pending. Run the final check against the clean reviewed commit
+with the completed copy of the acceptance record.
+
+```powershell
+uv run --frozen python packaging/release_evidence.py output/releases --commit $revision --evidence review/acceptance.json
+```
+
+An optional `--materials` argument cross-checks an additional copy of the
+included FFmpeg source ZIP. These commands validate evidence locally. They
+do not publish anything or decide legal compliance. Before authorizing a
+release, confirm that the draft includes both matching source archives,
+clear download directions, the notices and the checksums. Keep the source
+available alongside distributed packages at no additional charge and
+verify the downloads as a recipient. The preview remains unsigned.

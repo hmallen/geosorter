@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -64,7 +65,7 @@ OK_PROBE = ProbeResult(ok=True, codec="h264", width=3840, height=2160,
 # Real ffprobe stderr shape: the moov line comes BEFORE the generic summary line
 # (classification must scan the whole message, not just the last line).
 MOOV_PROBE = ProbeResult(
-    ok=False,
+    ok=False, invalid_media=True,
     error="[mov,mp4 @ 0x1] moov atom not found\n"
           "x.MP4: Invalid data found when processing input",
 )
@@ -98,20 +99,20 @@ def test_parse_dji_name_other():
 
 def test_reference_candidates_prefers_split_sibling(cfg_and_conn):
     cfg, conn = cfg_and_conn
-    lib = str(cfg.library_root)
-    target = _seed(conn, dest_path=f"{lib}\\_no-gps\\2023-07-07\\DJI_0119_2.MP4",
+    lib = cfg.library_root
+    target = _seed(conn, dest_path=str(lib / "_no-gps/2023-07-07/DJI_0119_2.MP4"),
                    filename="DJI_0119_2.MP4")
-    sibling = _seed(conn, dest_path=f"{lib}\\A\\2023-07-07\\DJI_0119_1.MP4",
+    sibling = _seed(conn, dest_path=str(lib / "A/2023-07-07/DJI_0119_1.MP4"),
                     filename="DJI_0119_1.MP4", status="organized",
                     local_date="2023-07-07", codec="h265", width=3840, height=2160)
-    near = _seed(conn, dest_path=f"{lib}\\A\\2023-07-07\\DJI_0121.MP4",
+    near = _seed(conn, dest_path=str(lib / "A/2023-07-07/DJI_0121.MP4"),
                  filename="DJI_0121.MP4", status="organized",
                  local_date="2023-07-07", codec="h265")
-    _seed(conn, dest_path=f"{lib}\\B\\2026-01-01\\DJI_20260101000000_0001_D.MP4",
+    _seed(conn, dest_path=str(lib / "B/2026-01-01/DJI_20260101000000_0001_D.MP4"),
           filename="DJI_20260101000000_0001_D.MP4", status="organized",
           local_date="2026-01-01", codec="h264")
     # Broken (codec NULL) rows are never offered as references.
-    _seed(conn, dest_path=f"{lib}\\_no-gps\\2023-07-07\\DJI_0122_2.MP4",
+    _seed(conn, dest_path=str(lib / "_no-gps/2023-07-07/DJI_0122_2.MP4"),
           filename="DJI_0122_2.MP4")
     conn.commit()
 
@@ -131,12 +132,12 @@ def test_reference_candidates_unknown_id(cfg_and_conn):
 
 def test_reference_candidates_no_recommendation_on_tie(cfg_and_conn):
     cfg, conn = cfg_and_conn
-    lib = str(cfg.library_root)
-    target = _seed(conn, dest_path=f"{lib}\\_no-gps\\x\\IMG_A.MP4",
+    lib = cfg.library_root
+    target = _seed(conn, dest_path=str(lib / "_no-gps/x/IMG_A.MP4"),
                    filename="IMG_A.MP4")
-    _seed(conn, dest_path=f"{lib}\\A\\IMG_B.MP4", filename="IMG_B.MP4",
+    _seed(conn, dest_path=str(lib / "A/IMG_B.MP4"), filename="IMG_B.MP4",
           status="organized", codec="h264")
-    _seed(conn, dest_path=f"{lib}\\B\\IMG_C.MP4", filename="IMG_C.MP4",
+    _seed(conn, dest_path=str(lib / "B/IMG_C.MP4"), filename="IMG_C.MP4",
           status="organized", codec="h264")
     conn.commit()
     candidates = reference_candidates(cfg, target)
@@ -377,7 +378,7 @@ def test_discard_repair_removes_work_files(cfg_and_conn):
     fixed = root / "fixed" / f"{target_id}_DJI_0771.MP4"
     backup = root / "backups" / f"{target_id}_DJI_0771.MP4"
     fixed.write_bytes(b"x")
-    backup.write_bytes(b"y")
+    backup.write_bytes(b"broken-video-data")  # a redundant copy of the current original
 
     out = discard_repair(cfg, target_id)
     assert not fixed.exists() and not backup.exists()
@@ -394,17 +395,19 @@ def test_delete_broken_zero_byte(cfg_and_conn):
     srt = quarantine / "DJI_0106.SRT"
     srt.write_bytes(b"telemetry")
     file_id = _seed(conn, dest_path=str(empty), filename=empty.name,
-                    batch_id="batch1")
+                    batch_id="batch1", sha256=sha256(b"").hexdigest())
     conn.execute(
         "INSERT INTO file_companions(primary_file_id, dest_path, companion_type) "
         "VALUES (?,?,?)",
         (file_id, str(srt), "srt"),
     )
-    conn.execute(
-        "INSERT INTO moves(file_id, batch_id, source_path, dest_path, "
-        "source_sha256, status) VALUES (?,?,?,?,?,'copy_verified')",
-        (file_id, "batch1", "inbox/DJI_0106.MP4", str(empty), "deadbeef"),
-    )
+    for member, fid in [(empty, file_id), (srt, None)]:
+        digest = sha256(member.read_bytes()).hexdigest()
+        conn.execute(
+            "INSERT INTO moves(file_id, batch_id, source_path, dest_path, "
+            "source_sha256, dest_sha256, status) VALUES (?,?,?,?,?,?,'source_deleted')",
+            (fid, "batch1", f"inbox/{member.name}", str(member), digest, digest),
+        )
     conn.commit()
 
     out = delete_broken(cfg, file_id, probe_fn=lambda path: pytest.fail(
@@ -438,7 +441,8 @@ def test_delete_broken_truncated_video(cfg_and_conn):
     quarantine.mkdir(parents=True)
     broken = quarantine / "DJI_0002.MP4"
     broken.write_bytes(b"truncated")
-    file_id = _seed(conn, dest_path=str(broken), filename=broken.name)
+    file_id = _seed(conn, dest_path=str(broken), filename=broken.name,
+                    sha256=sha256(broken.read_bytes()).hexdigest())
     conn.commit()
 
     out = delete_broken(cfg, file_id, probe_fn=lambda path: MOOV_PROBE)
@@ -474,7 +478,20 @@ def test_select_untrunc_asset_prefers_x64():
         select_untrunc_asset([{"name": "source.tar.gz"}])
 
 
-def test_install_untrunc_downloads_flattens_and_verifies(tmp_path):
+@pytest.fixture
+def windows_installer(monkeypatch):
+    # Exercise the offline ZIP and rollback logic even on POSIX hosts.
+    monkeypatch.setattr(repair, "_WINDOWS", True)
+
+
+def test_install_untrunc_other_platforms_leave_disk_untouched(tmp_path, monkeypatch):
+    monkeypatch.setattr(repair, "_WINDOWS", False)
+    with pytest.raises(RuntimeError, match="only automates the Windows build"):
+        install_untrunc(tmp_path / "tools")
+    assert not (tmp_path / "tools").exists()
+
+
+def test_install_untrunc_downloads_flattens_and_verifies(tmp_path, windows_installer):
     payload = _fake_zip_bytes(
         "untrunc_x64/untrunc.exe", "untrunc_x64/AVCODEC-57.DLL",
         "untrunc_x64/untrunc-gui.exe",
@@ -515,7 +532,7 @@ def test_install_untrunc_downloads_flattens_and_verifies(tmp_path):
     assert progress and result.release_tag == "latest"
 
 
-def test_install_untrunc_reuses_existing_binary(tmp_path):
+def test_install_untrunc_reuses_existing_binary(tmp_path, windows_installer):
     dest = tmp_path / "tools"
     dest.mkdir()
     (dest / "untrunc.exe").write_bytes(b"already-here")
@@ -531,7 +548,7 @@ def test_install_untrunc_reuses_existing_binary(tmp_path):
     assert verified == [result.exe_path]  # a stale/broken binary must still fail
 
 
-def test_install_untrunc_force_redownloads_over_existing(tmp_path):
+def test_install_untrunc_force_redownloads_over_existing(tmp_path, windows_installer):
     dest = tmp_path / "tools"
     dest.mkdir()
     (dest / "untrunc.exe").write_bytes(b"old")
@@ -549,7 +566,7 @@ def test_install_untrunc_force_redownloads_over_existing(tmp_path):
     assert result.exe_path.read_bytes() == b"binary!"  # replaced, not reused
 
 
-def test_install_untrunc_failed_verification_keeps_old_install(tmp_path):
+def test_install_untrunc_failed_verification_keeps_old_install(tmp_path, windows_installer):
     dest = tmp_path / "tools"
     dest.mkdir()
     (dest / "untrunc.exe").write_bytes(b"working")
@@ -571,7 +588,7 @@ def test_install_untrunc_failed_verification_keeps_old_install(tmp_path):
     assert (dest / "library.dll").read_bytes() == b"old dependency"
 
 
-def test_install_untrunc_without_exe_in_zip_fails(tmp_path):
+def test_install_untrunc_without_exe_in_zip_fails(tmp_path, windows_installer):
     payload = _fake_zip_bytes("untrunc_x64/README.txt")
     with pytest.raises(RuntimeError, match="did not contain untrunc.exe"):
         install_untrunc(
@@ -678,7 +695,7 @@ def repair_client(tmp_path, monkeypatch):
     conn = db.connect(cfg.index_db_path, integrity_check=False)
     db.init_index_schema(conn)
     healthy_id = _seed(conn, dest_path=str(healthy), filename=healthy.name)
-    empty_id = _seed(conn, dest_path=str(empty), filename=empty.name)
+    empty_id = _seed(conn, dest_path=str(empty), filename=empty.name, sha256=sha256(b"").hexdigest())
     conn.commit()
     conn.close()
 

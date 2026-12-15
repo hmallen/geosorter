@@ -14,7 +14,7 @@ datas += collect_data_files('certifi')
 for package in ('geosorter', 'fastapi', 'pydantic', 'starlette', 'uvicorn'):
     datas += copy_metadata(package)
 a = Analysis([str(root / 'packaging/entry.py')], pathex=[str(root / 'src')],
-             binaries=binaries, datas=datas, hiddenimports=hidden + ['tkinter', 'tkinter.filedialog', 'tkinter.messagebox'],
+             binaries=binaries, datas=datas, hookspath=[str(root / 'packaging')], hiddenimports=hidden + ['tkinter', 'tkinter.filedialog', 'tkinter.messagebox'],
              excludes=['pytest', 'IPython', 'matplotlib', 'scipy'], noarchive=False)
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='GeoSorter',

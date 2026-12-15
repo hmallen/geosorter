@@ -6,7 +6,6 @@ the nearest-in-time item that *has* a coordinate, but only within ``max_gap``.
 
 from datetime import datetime, timedelta, timezone
 
-from geosorter import inference
 from geosorter.inference import InferenceResult, infer_locations
 
 UTC = timezone.utc

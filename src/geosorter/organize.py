@@ -27,11 +27,15 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import db, duplicates, geocoder, grouping, inference, misc_parser, move_engine, pathing, tz_resolver
+from . import (
+    db, duplicates, file_ops, geocoder, grouping, inference,
+    library_guard, misc_parser, move_engine, pathing, repair_log, tz_resolver,
+)
 from .metadata import MediaMetadata, MetadataExtractor
 
 # Files whose extension implies a video when ExifTool cannot read the metadata.
@@ -76,6 +80,7 @@ class VerifyReport:
     ok: int = 0
     mismatched: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
 
 
 def make_batch_id(now: datetime, rand_hex: str) -> str:
@@ -179,27 +184,92 @@ def _is_duplicate(conn, primary: Path, src_sha: str) -> bool:
     return mine is None
 
 
-def _resolve_collision(conn, primary: Path, dest_path: str) -> str:
-    """Suffix the path if a *different* source already occupies it; else unchanged."""
-    row = conn.execute(
-        "SELECT m.source_path FROM files f LEFT JOIN moves m ON m.file_id = f.id "
-        "WHERE f.dest_path=? LIMIT 1",
-        (dest_path,),
+def _group_targets(primary, dest, companions):
+    targets = [(primary, dest)]
+    for source, kind in companions:
+        make_path = _frame_dest if kind in ("hyperlapse_frame", "panorama_frame") else _companion_dest
+        targets.append((source, make_path(dest, primary, source)))
+    return targets
+
+
+def _retire_superseded_copies(index, primary, digests, companions, report):
+    """Release unfinished claims for an upload that changed before cataloging.
+
+    Either the primary or a sidecar can finish uploading while another file
+    is being copied. Preserve the old bytes and audit records, and give the
+    complete group a fresh set of paths. Never retire a cataloged capture.
+    """
+    earlier = index.execute(
+        "SELECT dest_path, source_sha256 FROM moves WHERE source_path=? "
+        "AND file_id IS NULL AND status IN ('pending','copy_verified','failed')",
+        (str(primary),),
+    ).fetchall()
+    for old_dest, old_digest in earlier:
+        targets = _group_targets(primary, old_dest, companions)
+        if old_digest == digests[primary] and not any(
+            index.execute(
+                "SELECT 1 FROM moves WHERE source_path=? AND dest_path=? AND source_sha256<>? "
+                "AND status IN ('pending','copy_verified','failed')",
+                (str(source), dest, digests[source]),
+            ).fetchone()
+            for source, dest in targets[1:] if source in digests
+        ):
+            continue
+        report.warnings.append(
+            f"{primary.name} or a companion changed since an interrupted import. "
+            f"Earlier copies at {_strip(old_dest)} will be left in place."
+        )
+        if report.dry_run:
+            continue
+        with index:
+            for source, dest in targets:
+                index.execute(
+                    "UPDATE moves SET status='aborted' WHERE source_path=? AND dest_path=? "
+                    "AND file_id IS NULL AND status IN ('pending','copy_verified','failed') "
+                    "AND NOT EXISTS (SELECT 1 FROM files WHERE dest_path=?) "
+                    "AND NOT EXISTS (SELECT 1 FROM file_companions WHERE dest_path=?)",
+                    (str(source), dest, dest, dest),
+                )
+
+
+def _plan_destinations(index, primary, digest, proposed, companions):
+    """Reserve a common suffix for the whole group, including unindexed files.
+
+    An interrupted copy keeps its original target. Its bytes must still pass
+    the move engine's checks. The final publish is always exclusive, because
+    checking paths here cannot reserve them on a shared drive.
+    """
+    previous = index.execute(
+        "SELECT dest_path FROM moves WHERE source_path=? AND source_sha256=? "
+        "AND status IN ('pending','copy_verified','failed')",
+        (str(primary), digest),
     ).fetchone()
-    if row is None or row[0] == str(primary):
-        return dest_path
-    final = _strip(dest_path)
-    prefix = dest_path[: len(dest_path) - len(final)]
-    stem, ext = os.path.splitext(final)
-    n = 2
+    stem, ext = os.path.splitext(proposed)
+    number = 1
     while True:
-        candidate = f"{prefix}{stem}_{n}{ext}"
-        taken_in_db = conn.execute(
-            "SELECT 1 FROM files WHERE dest_path=? LIMIT 1", (candidate,)
-        ).fetchone()
-        if taken_in_db is None and not os.path.exists(f"{stem}_{n}{ext}"):
-            return candidate
-        n += 1
+        candidate = previous[0] if previous else proposed if number == 1 else f"{stem}_{number}{ext}"
+        targets = _group_targets(primary, candidate, companions)
+        keys = {os.path.normcase(_strip(path)) for _, path in targets}
+        if len(keys) != len(targets):
+            raise file_ops.MediaConflict(f"{primary}: duplicate destinations within one capture")
+
+        for source, path in targets:
+            cataloged = index.execute(
+                "SELECT 1 FROM files WHERE dest_path=? UNION ALL "
+                "SELECT 1 FROM file_companions WHERE dest_path=? LIMIT 1", (path, path)
+            ).fetchone()
+            claim = index.execute(
+                "SELECT source_path, status FROM moves WHERE dest_path=? LIMIT 1", (path,)
+            ).fetchone()
+            if previous and not cataloged and claim and claim[0] == str(source) and claim[1] in ("copy_verified", "failed", "pending"):
+                continue
+            if cataloged or claim or file_ops.lookup(_strip(path)) is not None:
+                if previous:
+                    raise file_ops.MediaConflict(f"Interrupted move's destination is occupied: {path}")
+                break
+        else:
+            return targets
+        number += 1
 
 
 def _relocate_duplicate(index, group, companions, inbox, matched_dest: str, report) -> None:
@@ -230,7 +300,7 @@ def _same_volume(a: Path, b: Path) -> bool:
 
     Compares ``os.stat().st_dev`` (on Windows the volume serial), so an inbox and a
     library that are two folders on one SMB share / one local disk are recognized as
-    same-volume. A move within one volume can be an atomic, server-side ``os.replace``
+    same-volume. A move within one volume can be an atomic, server-side no-overwrite
     rename (zero bytes over the wire) instead of a copy+verify+delete. Mis-detection
     is always safe: a false negative just keeps the (correct, slower) copy path, and a
     false positive surfaces as an ``EXDEV`` failure in ``move_engine.rename_in_place``
@@ -263,45 +333,29 @@ def _disk_preflight(total_bytes: int, library: Path, margin_bytes: int) -> None:
 
 
 def _sweep_stale_partials(index) -> None:
-    """Delete ``.partial`` files left by a crashed prior run (reclaim the share).
-
-    Every ``.partial`` corresponds to a committed ``moves`` row in ``status='pending'``
-    (the row is inserted and committed before the copy begins), so the orphans can be
-    found from the index DB — no full-library walk, which would be brutal over SMB at
-    20k files. The pending rows are left intact: a re-processed group resumes through
-    the move engine, which overwrites its partial anyway.
-    """
-    for (dest_path,) in index.execute(
-        "SELECT dest_path FROM moves WHERE status='pending'"
-    ).fetchall():
-        move_engine._cleanup(_strip(dest_path) + ".partial")
+    """Reclaim only the unique temporary siblings recorded by this catalog."""
+    for dest, partial in index.execute(
+        "SELECT dest_path, partial_path FROM moves WHERE status='pending' AND partial_path IS NOT NULL"
+    ):
+        move_engine.discard_staging(dest, partial)
 
 
 def _finalize_renamed_pending(index) -> None:
-    """Finalize ``pending`` rows left by a same-volume rename that crashed mid-flip.
-
-    On the rename path the source is removed atomically by ``os.replace``; if the
-    process dies in the sub-millisecond window between that and the
-    ``status='source_deleted'`` commit, the row is left ``pending`` with the source
-    gone and the destination present. Because resume rebuilds capture groups from the
-    *inbox* (where the source no longer is), that row would never be reconciled — so the
-    file, though already filed (its ``files`` row was persisted first), would keep a
-    ``pending`` move row that ``undo`` mishandles. This sweep reconciles such rows from
-    the move log directly (mirroring :func:`_sweep_stale_partials`): a ``pending`` row
-    whose source is GONE and whose destination EXISTS is flipped to ``source_deleted``
-    with ``dest_sha256`` = the stored source hash (the bytes are identical — a rename
-    copied nothing). It never touches a pending COPY row, whose source is still present.
-    """
-    for source_path, dest_path, sha in index.execute(
-        "SELECT source_path, dest_path, source_sha256 FROM moves WHERE status='pending'"
-    ).fetchall():
-        if not os.path.exists(source_path) and os.path.exists(_strip(dest_path)):
+    """Reconcile a crash after publication/deletion but before the status commit."""
+    rows = index.execute(
+        "SELECT id, source_path, dest_path, source_sha256 FROM moves "
+        "WHERE status IN ('pending', 'copy_verified')"
+    ).fetchall()
+    with index:
+        for move_id, source, dest, digest in rows:
+            if file_ops.lookup(source) is not None or file_ops.lookup(_strip(dest)) is None:
+                continue
+            if file_ops.stable_hash(_strip(dest)) != digest:
+                raise file_ops.MediaConflict(f"Interrupted move's destination changed: {dest}")
             index.execute(
-                "UPDATE moves SET status='source_deleted', dest_sha256=?, "
-                "completed_at=datetime('now') WHERE source_path=? AND source_sha256=?",
-                (sha, source_path, sha),
+                "UPDATE moves SET status='source_deleted', dest_sha256=?, partial_path=NULL, "
+                "completed_at=datetime('now') WHERE id=?", (digest, move_id)
             )
-    index.commit()
 
 
 def _unextractable_md(path: Path) -> MediaMetadata:
@@ -449,6 +503,7 @@ def run_organize(
     index = db.connect(cfg.index_db_path)
     db.init_index_schema(index)
     geonames = db.connect(cfg.geonames_db_path, integrity_check=False)
+    report = BatchReport(batch_id="(dry-run)", dry_run=dry_run)
     try:
         paths = grouping.scan_inbox_files(inbox)
         pre = grouping.prescan_inbox(paths, inbox_root=inbox)
@@ -459,7 +514,6 @@ def run_organize(
                 for g in groups
                 if g.primary.relative_to(inbox).as_posix() in selected_primaries
             ]
-        report = BatchReport(batch_id="(dry-run)", dry_run=dry_run)
         report.warnings.extend(pre.warnings)
         report.unclaimed = len(pre.unclaimed)
 
@@ -486,9 +540,9 @@ def run_organize(
         # path (they cost SMB round trips and can never trip — nothing fills up).
         same_volume = False
         if not dry_run:
+            identity = library_guard.identify(index, library, create=True)
             _sweep_stale_partials(index)  # reclaim a crashed prior run's .partial files
             _finalize_renamed_pending(index)  # reconcile rename rows orphaned mid-flip
-            library.mkdir(parents=True, exist_ok=True)  # so `_same_volume` can stat it
             same_volume = _same_volume(inbox, library)
             if not same_volume:
                 _disk_preflight(total_bytes, library, margin_bytes)
@@ -500,15 +554,24 @@ def run_organize(
         # failure (a daemon crash at file 15k loses ≤1 file, not the whole pass).
         # Cancel is honoured in pass 2 (the move phase), not here: extraction is
         # read-only and the chunked daemons make it crash-resilient.
-        pending = [
-            (idx, group)
-            for idx, group in enumerate(groups)
-            if dry_run or not move_engine.is_already_moved(index, group.primary)
-        ]
+        pending = []
+        saved = {}
+        for idx, group in enumerate(groups):
+            prior = _saved_capture(index, group.primary)
+            if prior:
+                saved[idx] = prior
+            elif not move_engine.is_already_moved(index, group.primary):
+                pending.append((idx, group))
         extracted = _extract_pass(
             pending, extractor_factory, cfg.extract_chunk_size,
             cfg.extract_max_failures, report,
         )
+        if saved and not pending and not dry_run:
+            # An interrupted run keeps its original undo batch, even if the
+            # only remaining inbox file is the primary.
+            batches = {capture.batch_id for capture in saved.values()}
+            if len(batches) == 1:
+                report.batch_id = batches.pop()
 
         # Infer locations for no-GPS-but-timestamped captures from time-adjacent
         # GPS-bearing captures in this same batch (conservative: no neighbor in
@@ -517,7 +580,8 @@ def run_organize(
 
         # Pass 2 — geocode + group-atomic move each capture (no extractor needed).
         bytes_since_check = 0
-        for idx, group, md in extracted:
+        work = [(idx, groups[idx], None) for idx in saved] + extracted
+        for idx, group, md in work:
             if report.aborted:
                 break
             if cancel is not None and cancel():
@@ -544,25 +608,36 @@ def run_organize(
                         f"{cfg.disk_margin_gb} GB margin"
                     )
                     break
-            _process_group(group, md, inferred_map.get(idx), index, geonames,
-                           library, report, dry_run, progress, cfg.feature_proximity_km,
-                           byte_progress, cfg.retain_hyperlapse_frames,
-                           cfg.copy_retry_attempts, cfg.copy_retry_backoff_s,
-                           same_volume=same_volume, inbox=inbox,
-                           relocate_duplicates=cfg.relocate_duplicates,
-                           invalidate=invalidate)
+            if not dry_run:
+                library_guard.check(library, identity)
+            if idx in saved:
+                _resume_capture(index, saved[idx], group.primary, cfg, report, same_volume,
+                                progress, byte_progress, invalidate)
+            else:
+                _process_group(group, md, inferred_map.get(idx), index, geonames, cfg, report,
+                               progress, byte_progress, same_volume, invalidate)
             bytes_since_check += grp_bytes
 
-        if not dry_run:
+        if not dry_run and not report.aborted and not report.cancelled:
             _apply_catalog_ratings(
                 index, report, pre.unclaimed, cfg, archive=selected_primaries is None
             )
+            index.execute("DELETE FROM codec_stats WHERE batch_id=?", (report.batch_id,))
             index.execute(
                 "INSERT INTO codec_stats(batch_id, h264_count, h265_count, unknown_count) "
-                "VALUES (?,?,?,?)",
-                (report.batch_id, report.codec["h264"], report.codec["h265"], report.codec["unknown"]),
+                "SELECT ?, count(*) FILTER (WHERE codec='h264'), count(*) FILTER (WHERE codec='h265'), "
+                "count(*) FILTER (WHERE codec IS NULL OR codec NOT IN ('h264', 'h265')) "
+                "FROM files WHERE batch_id=? AND media_type='video'",
+                (report.batch_id, report.batch_id),
             )
             index.commit()
+        return report
+    except OSError as exc:
+        if report.batch_id == "(dry-run)" and not dry_run and not isinstance(exc, file_ops.MediaConflict):
+            raise
+        index.rollback()
+        report.aborted = True
+        report.failures.append(str(exc))
         return report
     finally:
         geonames.close()
@@ -644,11 +719,11 @@ def _apply_catalog_ratings(index, report, unclaimed, cfg, *, archive=True) -> No
                 src_sha = move_engine.sha256_file(p)
                 if dest.exists() and move_engine.sha256_file(dest) == src_sha:
                     continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, dest)
-                if move_engine.sha256_file(dest) != src_sha:
-                    dest.unlink(missing_ok=True)
-                    report.failures.append(f"{p}: catalog preserve-copy verify failed")
+                with file_ops.staging_file(dest) as stage:
+                    shutil.copy2(p, stage)
+                    if move_engine.sha256_file(stage) != src_sha:
+                        raise file_ops.MediaConflict(f"{p}: catalog preserve-copy verify failed")
+                    file_ops.publish_new(stage, dest)
             except OSError as exc:
                 report.failures.append(f"{p}: catalog preserve-copy error: {exc}")
         return
@@ -672,17 +747,146 @@ def _apply_catalog_ratings(index, report, unclaimed, cfg, *, archive=True) -> No
             report.failures.append(f"{p}: catalog archive error: {exc}")
 
 
-def _process_group(group, md, inferred, index, geonames, library, report, dry_run,
-                   progress, feature_proximity_km=5.0, byte_progress=None,
-                   retain_hyperlapse_frames=True, copy_retry_attempts=1,
-                   copy_retry_backoff_s=0.0, same_volume=False, inbox=None,
-                   relocate_duplicates=False, invalidate=None) -> None:
+@dataclass(frozen=True)
+class _SavedCapture:
+    file_id: int
+    batch_id: str
+    status: str
+    place: str | None
+    inferred: bool
+    ambiguous: bool
+    codec: str | None
+    media_type: str
+
+
+def _saved_capture(index, primary):
+    """A partial group may have its only GPS sidecar in the library already."""
+    row = index.execute(
+        "SELECT f.id, f.batch_id, f.status, f.place_string, f.gps_source='inferred', "
+        "f.tz_ambiguous, f.codec, f.media_type, m.source_sha256 "
+        "FROM files f JOIN moves m ON m.file_id=f.id AND m.dest_path=f.dest_path "
+        "WHERE m.source_path=? AND m.status <> 'source_deleted' ORDER BY m.id DESC LIMIT 1",
+        (str(primary),),
+    ).fetchone()
+    if row is None:
+        return None
+    if file_ops.stable_hash(primary) != row[-1]:
+        raise file_ops.MediaConflict(f"Source changed during an interrupted import: {primary}")
+    return _SavedCapture(*row[:-1])
+
+
+def _resume_capture(index, saved, primary, cfg, report, same_volume, progress, byte_progress, invalidate):
+    """Use the durable plan without rebuilding its metadata, paths, or links."""
+    if progress is not None:
+        progress(f"  {primary.name}")
+    rows = index.execute(
+        "WITH members AS ("
+        "SELECT dest_path, NULL AS kind, 0 AS seq FROM files WHERE id=? UNION ALL "
+        "SELECT dest_path, companion_type, id FROM file_companions WHERE primary_file_id=?"
+        ") SELECT m.source_path, members.dest_path, m.source_sha256, m.status, members.kind, "
+        "m.batch_id FROM members LEFT JOIN moves m ON m.dest_path=members.dest_path "
+        "ORDER BY members.seq", (saved.file_id, saved.file_id)
+    ).fetchall()
+    remaining = []
+    digests = {}
+    for source, dest, digest, status, kind, batch in rows:
+        if not source or batch != saved.batch_id:
+            raise file_ops.MediaConflict(f"Missing or inconsistent move record for {dest}")
+        if status == "source_deleted":
+            if file_ops.stable_hash(_strip(dest)) != digest:
+                raise file_ops.MediaConflict(f"Previously moved file changed: {dest}")
+            continue
+        path = Path(source)
+        if file_ops.stable_hash(path) != digest:
+            raise file_ops.MediaConflict(f"Interrupted import's source changed: {source}")
+        remaining.append((path, dest))
+        digests[path] = digest
+        if status == "copy_verified":
+            same_volume = False  # finish a verified copy even if the mount changed
+    if not remaining or remaining[0][0] != primary:
+        raise file_ops.MediaConflict(f"Inconsistent primary move record for {primary}")
+    if not report.dry_run:
+        _transfer_group(index, cfg, saved.batch_id, remaining, digests, same_volume,
+                        byte_progress, persist=None)
+        _invalidate_moved(invalidate, remaining)
+    if saved.status == "quarantined":
+        report.quarantined += 1
+    else:
+        report.organized += 1
+        report.inferred += int(bool(saved.inferred))
+        place = saved.place or "_unknown"
+        report.per_place[place] = report.per_place.get(place, 0) + 1
+    report.companions += len(rows) - 1
+    report.tz_ambiguous += int(bool(saved.ambiguous))
+    if saved.media_type == "video":
+        report.codec[saved.codec if saved.codec in ("h264", "h265") else "unknown"] += 1
+
+
+def _transfer_group(index, cfg, batch_id, targets, digests, same_volume, byte_progress,
+                    persist, *, prepared=None):
+    """Verify all members, record the capture, then retire the primary last."""
+    for source, dest in targets:
+        library_guard.check_member(cfg.library_root, dest)
+    if same_volume:
+        with ExitStack() as stack:
+            if prepared is None:  # reopening a saved capture
+                prepared = {
+                    source: stack.enter_context(file_ops.verified_file(source, renaming=True))
+                    for source, _ in targets
+                }
+            for source, dest in targets:
+                prepared[source].check(source, digests[source])
+                if file_ops.lookup(_strip(dest)) is not None:
+                    raise file_ops.MediaConflict(f"Destination occupied: {dest}")
+                move_engine.record_pending(index, batch_id, source, dest, digests[source])
+            library_guard.check_bound(index, cfg.library_root)
+            if persist:
+                persist()
+            for source, dest in reversed(targets):
+                result = move_engine.rename_in_place(
+                    index, batch_id, source, dest, source_sha256=digests[source],
+                    prepared=prepared[source],
+                )
+                if result.status != "source_deleted":
+                    raise file_ops.MediaConflict(f"{source}: {result.error or result.status}")
+        return
+
+    for source, dest in targets:
+        tick = None
+        if byte_progress:
+            def tick(phase, done, total, name=source.name):
+                byte_progress(name, phase, done, total)
+        result = move_engine.copy_and_verify(
+            index, batch_id, source, dest, source_sha256=digests[source], progress=tick,
+            retry_attempts=cfg.copy_retry_attempts, retry_backoff_s=cfg.copy_retry_backoff_s,
+        )
+        if result.status != "copy_verified":
+            raise file_ops.MediaConflict(f"{source}: {result.error or result.status}")
+
+    # A later sidecar can take minutes to copy. Validate the entire set again
+    # and keep the files protected through the final, primary-last delete.
+    with ExitStack() as stack:
+        removals = {
+            source: stack.enter_context(file_ops.prepare_removal(source, _strip(dest), digests[source]))
+            for source, dest in targets
+        }
+        library_guard.check_bound(index, cfg.library_root)
+        if persist:
+            persist()
+        for source, _ in reversed(targets):
+            move_engine.commit_delete(index, source, digests[source], prepared=removals[source])
+
+
+def _process_group(group, md, inferred, index, geonames, cfg, report,
+                   progress, byte_progress, same_volume, invalidate) -> None:
     primary = group.primary
+    dry_run = report.dry_run
+    library = Path(cfg.library_root)
 
     # Effective companion set: a hyperlapse group with retention off files the render
     # alone (its frames stay in the inbox), so they leave the move/persist set here.
     companions = group.companions
-    if group.capture_kind == "hyperlapse" and not retain_hyperlapse_frames:
+    if group.capture_kind == "hyperlapse" and not cfg.retain_hyperlapse_frames:
         companions = [(p, t) for p, t in companions if t != "hyperlapse_frame"]
     frame_count = (
         sum(1 for _, t in companions if t in ("hyperlapse_frame", "panorama_frame"))
@@ -723,151 +927,61 @@ def _process_group(group, md, inferred, index, geonames, library, report, dry_ru
     else:
         geo = geocoder.reverse_geocode(
             geonames, md.lat, md.lon, cache_conn=(None if dry_run else index),
-            feature_proximity_km=feature_proximity_km,
+            feature_proximity_km=cfg.feature_proximity_km,
         )
         primary_dest = pathing.compute_dest_path(library, geo, local, primary.stem, primary.suffix)
 
-    if dry_run:
-        _tally(report, companions, geo, quarantine, local, was_inferred, frame_bytes)
-        return
+    with ExitStack() as stack:
+        prepared = {}
 
-    # Dedup hash for the primary. The primary is moved LAST on the rename path, so it
-    # is normally present here; it is absent only on crash recovery (already renamed but
-    # the moves row never reached source_deleted), where it is already filed — skip the
-    # dedup check (rename_in_place recovers its hash from the pending row).
-    if primary.exists():
-        src_sha = move_engine.sha256_file(primary)
+        def read_source(source):
+            tick = None
+            if byte_progress:
+                def tick(done, total):
+                    byte_progress(source.name, "hashing", done, total)
+            guard = file_ops.verified_file(source, renaming=same_volume, progress=tick)
+            if same_volume:
+                # Hold the primary and companions from the first read through
+                # the last rename, without re-reading a multi-GB source.
+                prepared[source] = stack.enter_context(guard)
+                return prepared[source].digest
+            with guard as verified:
+                return verified.digest
+
+        src_sha = read_source(primary)
         if _is_duplicate(index, primary, src_sha):
             report.duplicates_skipped += 1
-            matched = index.execute(
-                "SELECT id, dest_path FROM files WHERE sha256=? LIMIT 1", (src_sha,)
-            ).fetchone()
-            if relocate_duplicates and inbox is not None:
-                _relocate_duplicate(index, group, companions, inbox,
-                                    _strip(matched[1]) if matched else "", report)
-            else:
-                # Relocation off: the file stays in the inbox, so persist a
-                # pending-duplicates row for the review panel — without it every
-                # future run re-hashes and re-skips this source invisibly.
-                duplicates.record(
-                    index,
-                    source_path=str(primary),
-                    sha256=src_sha,
-                    companion_paths=[str(c) for c, _t in companions],
-                    matched_file_id=matched[0] if matched else None,
-                    matched_dest_path=_strip(matched[1]) if matched else None,
-                    batch_id=report.batch_id,
-                )
+            if not dry_run:
+                matched = index.execute(
+                    "SELECT id, dest_path FROM files WHERE sha256=? LIMIT 1", (src_sha,)
+                ).fetchone()
+                if cfg.relocate_duplicates:
+                    _relocate_duplicate(index, group, companions, cfg.inbox_path,
+                                        _strip(matched[1]), report)
+                else:
+                    duplicates.record(
+                        index, source_path=str(primary), sha256=src_sha,
+                        companion_paths=[str(c) for c, _t in companions],
+                        matched_file_id=matched[0], matched_dest_path=_strip(matched[1]),
+                        batch_id=report.batch_id,
+                    )
             return
-    else:
-        src_sha = None
-    primary_dest = _resolve_collision(index, primary, primary_dest)
 
-    files_to_move = [(primary, primary_dest)]
-    for cpath, ctype in companions:
-        cdest = (
-            _frame_dest(primary_dest, primary, cpath)
-            if ctype in ("hyperlapse_frame", "panorama_frame")
-            else _companion_dest(primary_dest, primary, cpath)
-        )
-        files_to_move.append((cpath, cdest))
+        digests = {primary: src_sha}
+        if not dry_run:
+            for source, _ in companions:
+                digests[source] = read_source(source)
 
-    # SAFETY (recycled-filename collision): a capture group must never resolve two of
-    # its own files to one destination. Per-directory grouping makes this impossible,
-    # but guard it so any future regression skips the group loudly instead of letting
-    # the move engine overwrite one file with another.
-    dests = [dp for _sp, dp in files_to_move]
-    if len(set(dests)) != len(dests):
-        dupes = sorted({d for d in dests if dests.count(d) > 1})
-        report.failures.append(
-            f"{primary.name}: capture group resolved to duplicate destination(s) "
-            f"{dupes}; skipped to avoid overwrite"
-        )
-        return
+        _retire_superseded_copies(index, primary, digests, companions, report)
+        targets = _plan_destinations(index, primary, src_sha, primary_dest, companions)
+        if not dry_run:
+            def persist():
+                _persist(index, report, md, geo, local, quarantine, primary, targets[0][1],
+                         companions, targets, digests, group.capture_kind, frame_count)
 
-    if same_volume:
-        # Same-volume fast path: atomic server-side rename (no copy, no verify read-back,
-        # no separate delete — os.replace moves zero bytes and removes the source
-        # atomically). It stays GROUP-ATOMIC the same way the copy path is: the whole
-        # group is recorded in the move log and its files/file_companions rows are
-        # persisted while every source is STILL in the inbox (steps 1-2), and only THEN
-        # is each file renamed (step 3, companions first, primary LAST). So the primary's
-        # source_deleted (the group-done sentinel Pass 1's `is_already_moved` skip relies
-        # on) can never exist without a durable files row — a crash never orphans an
-        # unindexed file in the library; it leaves a recoverable partial group.
-
-        # 1. Record a pending moves row for every file whose source is still present
-        #    (so we always hash the CURRENT bytes — never trust a stale prior-run row's
-        #    hash for a file the user may have swapped). A source that is already gone was
-        #    renamed by a prior crashed run; it is left for step 3's rename_in_place to
-        #    finalize from its existing row. record_pending keeps every present source in
-        #    the inbox at this point.
-        shas: dict[Path, str] = {}
-        for sp, dp in files_to_move:
-            if not sp.exists():
-                continue
-            sha = src_sha if (sp == primary and src_sha is not None) else move_engine.sha256_file(sp)
-            move_engine.record_pending(index, report.batch_id, sp, dp, sha)
-            shas[sp] = sha
-        # 2. Persist files/file_companions/moves-link BEFORE any source leaves the inbox.
-        primary_sha = shas.get(primary) or _row_sha(index, primary)
-        _persist(index, report, md, geo, local, quarantine, primary, primary_dest,
-                 companions, files_to_move, primary_sha, group.capture_kind, frame_count)
-        # 3. Finalize each move with an atomic rename — companions first, primary LAST.
-        #    rename_in_place handles a source already gone (resume) via its recovery path.
-        for sp, dp in reversed(files_to_move):
-            if move_engine.is_already_moved(index, sp):
-                continue
-            outcome = move_engine.rename_in_place(
-                index, report.batch_id, sp, dp, source_sha256=shas.get(sp),
-            )
-            if outcome.status == "failed":
-                report.aborted = True
-                report.failures.append(f"{sp}: {outcome.error}")
-                return  # files row already durable; re-run completes the renames
-        _invalidate_moved(invalidate, files_to_move)
-        _tally(report, companions, geo, quarantine, local, was_inferred, frame_bytes)
-        return
-
-    # Phase A: copy + verify every file in the group (no deletes yet). Record each
-    # file's verified source hash so Phase B's delete keys on the exact moves row.
-    shas: dict[Path, str] = {}
-    for sp, dp in files_to_move:
-        if move_engine.is_already_moved(index, sp):
-            continue
-        bp = (
-            (lambda phase, done, total, _name=sp.name: byte_progress(_name, phase, done, total))
-            if byte_progress is not None
-            else None
-        )
-        # Reuse the primary's dedup hash (computed above) so copy_and_verify does
-        # not re-read the primary just to re-hash it (companions have no pre-hash).
-        # Per-file retry+backoff rides a transient SMB blip without aborting the batch.
-        outcome = move_engine.copy_and_verify(
-            index, report.batch_id, sp, dp,
-            source_sha256=src_sha if sp == primary else None,
-            progress=bp,
-            retry_attempts=copy_retry_attempts,
-            retry_backoff_s=copy_retry_backoff_s,
-        )
-        if outcome.status == "failed":
-            report.aborted = True
-            report.failures.append(f"{sp}: {outcome.error}")
-            return  # group-atomic: delete NO source in this group, halt the batch
-        shas[sp] = outcome.source_sha256
-
-    # Phase B: persist the index rows, then delete sources — companions first, the
-    # primary last, so the primary's source_deleted row is a reliable group-done
-    # sentinel. Delete keys on the stored hash, never a re-hash of the live file.
-    primary_sha = shas.get(primary) or _stored_sha(index, primary)
-    _persist(index, report, md, geo, local, quarantine, primary, primary_dest,
-             companions, files_to_move, primary_sha, group.capture_kind, frame_count)
-    for sp, _dp in reversed(files_to_move):
-        sha = shas.get(sp)
-        if sha is not None:  # already-deleted files (skipped in Phase A) need nothing
-            move_engine.commit_delete(index, sp, sha)
-
-    _invalidate_moved(invalidate, files_to_move)
+            _transfer_group(index, cfg, report.batch_id, targets, digests, same_volume,
+                            byte_progress, persist, prepared=prepared)
+            _invalidate_moved(invalidate, targets)
     _tally(report, companions, geo, quarantine, local, was_inferred, frame_bytes)
 
 
@@ -887,51 +1001,53 @@ def _invalidate_moved(invalidate, files_to_move) -> None:
 
 
 def _persist(index, report, md, geo, local, quarantine, primary, primary_dest,
-             companions, files_to_move, primary_sha, capture_kind, frame_count) -> None:
-    """Insert/refresh the ``files`` row and its ``file_companions`` (idempotent)."""
-    row = index.execute("SELECT id FROM files WHERE dest_path=?", (primary_dest,)).fetchone()
-    if row is not None:
-        file_id = row[0]
-    else:
-        cur = index.execute(
-            "INSERT INTO files(geonameid, place_string, dest_path, filename, media_type, "
-            "capture_ts_utc, capture_ts_local, local_date, lat, lon, gps_source, "
-            "geocode_confidence, tz_ambiguous, codec, width, height, duration_s, sha256, "
-            "status, batch_id, capture_kind, frame_count) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                geo.geonameid if geo else None,
-                geo.place_string if geo else None,
-                primary_dest,
-                os.path.basename(_strip(primary_dest)),
-                md.media_type,
-                local.capture_ts_utc,
-                local.capture_ts_local,
-                local.local_date,
-                md.lat,
-                md.lon,
-                md.gps_source,
-                geo.geocode_confidence if geo else None,
-                int(local.tz_ambiguous),
-                md.codec,
-                md.width,
-                md.height,
-                md.duration_s,
-                primary_sha,
-                "quarantined" if quarantine else "organized",
-                report.batch_id,
-                capture_kind,
-                frame_count,
-            ),
-        )
-        file_id = cur.lastrowid
-
-    # Link the primary's moves row and (re)write companion rows idempotently.
-    index.execute(
-        "UPDATE moves SET file_id=? WHERE source_path=? AND file_id IS NULL",
-        (file_id, str(primary)),
+             companions, files_to_move, digests, capture_kind, frame_count) -> None:
+    """Commit the group before any original disappears from its inbox path."""
+    cur = index.execute(
+        "INSERT INTO files(geonameid, place_string, dest_path, filename, media_type, "
+        "capture_ts_utc, capture_ts_local, local_date, lat, lon, gps_source, "
+        "geocode_confidence, tz_ambiguous, codec, width, height, duration_s, sha256, "
+        "status, batch_id, capture_kind, frame_count) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            geo.geonameid if geo else None,
+            geo.place_string if geo else None,
+            primary_dest,
+            os.path.basename(_strip(primary_dest)),
+            md.media_type,
+            local.capture_ts_utc,
+            local.capture_ts_local,
+            local.local_date,
+            md.lat,
+            md.lon,
+            md.gps_source,
+            geo.geocode_confidence if geo else None,
+            int(local.tz_ambiguous),
+            md.codec,
+            md.width,
+            md.height,
+            md.duration_s,
+            digests[primary],
+            "quarantined" if quarantine else "organized",
+            report.batch_id,
+            capture_kind,
+            frame_count,
+        ),
     )
-    index.execute("DELETE FROM file_companions WHERE primary_file_id=?", (file_id,))
+    file_id = cur.lastrowid
+
+    # Link only this transfer. Reused card paths (including an identical SRT)
+    # can have several older moves that must remain in their own undo batches.
+    for source, dest in files_to_move:
+        changed = index.execute(
+            "UPDATE moves SET file_id=?, batch_id=? WHERE source_path=? "
+            "AND source_sha256=? AND dest_path=? AND file_id IS NULL "
+            "AND status IN ('pending','copy_verified','failed')",
+            (file_id if source == primary else None, report.batch_id,
+             str(source), digests[source], dest),
+        )
+        if changed.rowcount != 1:
+            raise file_ops.MediaConflict(f"Unexpected move record for {source}")
     for (cpath, ctype), (_sp, cdest) in zip(companions, files_to_move[1:]):
         index.execute(
             "INSERT INTO file_companions(primary_file_id, dest_path, companion_type) VALUES (?,?,?)",
@@ -941,31 +1057,6 @@ def _persist(index, report, md, geo, local, quarantine, primary, primary_dest,
     # (the matched library file was undone, so this run imported the former dup).
     duplicates.prune(index, str(primary))
     index.commit()
-
-
-def _stored_sha(index, primary: Path) -> str:
-    """The verified source hash from the primary's moves row (fallback on recovery)."""
-    row = index.execute(
-        "SELECT source_sha256 FROM moves WHERE source_path=? "
-        "AND status IN ('copy_verified','source_deleted') LIMIT 1",
-        (str(primary),),
-    ).fetchone()
-    return row[0] if row else move_engine.sha256_file(primary)
-
-
-def _row_sha(index, source: Path) -> str:
-    """Source hash from this source's most recent ``moves`` row (any status).
-
-    Used on the same-volume path where a file may already be recorded (a prior crashed
-    run's ``pending`` row) or even already renamed away — so its hash must come from the
-    row, not from re-reading a possibly-absent source. Falls back to hashing the live
-    file only when no row exists (which implies the source is still present).
-    """
-    row = index.execute(
-        "SELECT source_sha256 FROM moves WHERE source_path=? ORDER BY id DESC LIMIT 1",
-        (str(source),),
-    ).fetchone()
-    return row[0] if row else move_engine.sha256_file(source)
 
 
 def _tally(report, companions, geo, quarantine, local, was_inferred=False,
@@ -990,20 +1081,46 @@ def verify_library(cfg) -> VerifyReport:
     db.init_index_schema(index)  # tolerate a never-organized library (empty moves)
     report = VerifyReport()
     try:
-        rows = index.execute(
-            "SELECT dest_path, dest_sha256 FROM moves "
-            "WHERE status IN ('copy_verified','source_deleted') AND dest_sha256 IS NOT NULL"
-        ).fetchall()
-        for dest_path, dest_sha in rows:
+        repair_log.reconcile(index, cfg.library_root)
+        # A matching hash alone does not establish a usable catalog entry.
+        # Report unfinished moves, split batches, and unlinked media separately.
+        report.incomplete.extend(
+            _strip(row[0]) for row in index.execute("SELECT dest_path FROM repair_pending")
+        )
+        expected = {}
+        for path, digest, status, file_id, batch in index.execute(
+            "SELECT dest_path, dest_sha256, status, file_id, batch_id FROM moves "
+            "WHERE status IN ('copy_verified','source_deleted')"
+        ):
+            expected[path] = (digest, file_id, batch)
+            if status != "source_deleted" or not digest:
+                report.incomplete.append(_strip(path))
+        linked = set()
+        for path, file_id, digest, batch in index.execute(
+            "SELECT dest_path, id, sha256, batch_id FROM files UNION ALL "
+            "SELECT c.dest_path, NULL, NULL, f.batch_id FROM file_companions c "
+            "JOIN files f ON f.id=c.primary_file_id"
+        ):
+            logged = expected.get(path)
+            if (not logged or logged[1:] != (file_id, batch)
+                    or (digest is not None and digest != logged[0]) or path in linked):
+                report.incomplete.append(_strip(path))
+            linked.add(path)
+            expected.setdefault(path, (digest, file_id, batch))
+
+        for path, (digest, _, _) in expected.items():
+            on_disk = _strip(path)
+            # Archived DJI MISC databases intentionally have no files row.
+            if path not in linked and Path(on_disk).suffix.lower() != ".db":
+                report.incomplete.append(on_disk)
             report.checked += 1
-            on_disk = _strip(dest_path)
-            if not os.path.exists(on_disk):
+            if file_ops.lookup(on_disk) is None:
                 report.missing.append(on_disk)
-                continue
-            if move_engine.sha256_file(on_disk) == dest_sha:
+            elif digest and file_ops.stable_hash(on_disk) == digest:
                 report.ok += 1
             else:
                 report.mismatched.append(on_disk)
+        report.incomplete = sorted(set(report.incomplete))
         return report
     finally:
         index.close()

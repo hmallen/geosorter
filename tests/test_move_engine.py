@@ -2,6 +2,8 @@
 
 import errno
 
+import pytest
+
 from geosorter import db, move_engine
 
 BATCH = "20260531T120000-abcdef"
@@ -540,7 +542,7 @@ def test_rename_in_place_crash_finalizes_from_pending(tmp_path):
 
 
 def test_rename_in_place_cross_device_fails_safely(tmp_path, monkeypatch):
-    # If same-volume detection were wrong, os.replace raises EXDEV. The move is marked
+    # A wrong volume guess makes no-replace publication raise EXDEV. The move is marked
     # failed and the source is left untouched (no data loss) — fail-safe abort.
     conn = _index(tmp_path)
     src = _src(tmp_path)
@@ -549,7 +551,7 @@ def test_rename_in_place_cross_device_fails_safely(tmp_path, monkeypatch):
     def _exdev(s, d):
         raise OSError(errno.EXDEV, "Invalid cross-device link")
 
-    monkeypatch.setattr(move_engine.os, "replace", _exdev)
+    monkeypatch.setattr(move_engine.file_ops, "publish_new", _exdev)
     try:
         outcome = move_engine.rename_in_place(conn, BATCH, src, dest)
         row = _moves_row(conn, src)

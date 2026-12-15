@@ -23,6 +23,7 @@ import LoadingImage from './LoadingImage'
 
 interface Props {
   files: LibraryFeature[]
+  onRetryMap?: () => void
   // Flight assignments are inferred from the whole app-filtered library (before map
   // bounds), so a viewport subset cannot split or renumber a flight while panning.
   flightCatalog: FlightCatalog
@@ -58,8 +59,23 @@ const CATEGORY_LABELS: Record<MediaCategory, string> = {
 const HEADER_PX = 34
 const FLIGHT_HEADER_PX = 54
 
+// The virtualizer exposes a mutable object. Keep it in one non-memoized
+// hook and give the panel fresh measurements on every scroll or resize.
+function useGridWindow(options: Parameters<typeof useVirtualizer<HTMLDivElement, HTMLDivElement>>[0]) {
+  'use no memo'
+  // eslint-disable-next-line react-hooks/incompatible-library -- read live methods only in this uncompiled hook
+  const grid = useVirtualizer(options)
+  return {
+    rows: grid.getVirtualItems(),
+    height: grid.getTotalSize(),
+    measure: grid.measureElement,
+    scrollToIndex: grid.scrollToIndex,
+  }
+}
+
 export default function FileListPanel({
   files,
+  onRetryMap,
   flightCatalog,
   onOpen,
   activeFlight,
@@ -219,7 +235,7 @@ export default function FileListPanel({
     [grouping.subgroupFlights, flightDateGroups, groups, columns],
   )
 
-  const virtualizer = useVirtualizer({
+  const { rows, height, measure, scrollToIndex } = useGridWindow({
     count: rowItems.length,
     getScrollElement: () => scrollRef.current,
     // Key each row by its CONTENT identity, not its index. The virtualizer caches
@@ -253,7 +269,7 @@ export default function FileListPanel({
     }
     const rowIndex = flightHeaderRowIndex(rowItems, activeFlight.key)
     if (rowIndex >= 0) {
-      virtualizer.scrollToIndex(rowIndex, { align: 'start' })
+      scrollToIndex(rowIndex, { align: 'start' })
       pendingFlightJump.current = null
     }
   }
@@ -272,9 +288,9 @@ export default function FileListPanel({
     if (!flightKey) return
     const rowIndex = flightHeaderRowIndex(rowItems, flightKey)
     if (rowIndex < 0) return
-    virtualizer.scrollToIndex(rowIndex, { align: 'start' })
+    scrollToIndex(rowIndex, { align: 'start' })
     pendingFlightJump.current = null
-  }, [rowItems, virtualizer])
+  }, [rowItems, scrollToIndex])
 
   const rootClass = `panel ${mobile ? 'panel--sheet' : 'panel--rail'}`
   const rootStyle = mobile ? { height: `${sheetFrac * 100}vh` } : { width }
@@ -306,7 +322,13 @@ export default function FileListPanel({
       )}
       <div className="panel-head">
         <div>
-          {empty ? (
+          {onRetryMap ? (
+            <>
+              <strong>Library</strong>
+              <br />
+              <small>{visibleFiles.length} files</small>
+            </>
+          ) : empty ? (
             <strong>In view</strong>
           ) : onePlace ? (
             <>
@@ -323,6 +345,12 @@ export default function FileListPanel({
           )}
         </div>
       </div>
+      {onRetryMap && (
+        <div className="map-unavailable" role="status">
+          <span>Map unavailable. Showing all matching files.</span>
+          <button type="button" onClick={onRetryMap}>Retry map</button>
+        </div>
+      )}
       {activeFlight && (
         <button
           className="current-flight"
@@ -384,14 +412,14 @@ export default function FileListPanel({
       </div>
       {empty && (
         <div className="panel-empty">
-          {filteredOut
+          {filteredOut || onRetryMap
             ? 'No captures match the current filters'
             : 'No captures in this view — pan or zoom the map'}
         </div>
       )}
       <div className="grid" ref={scrollRef}>
-        <div className="grid-sizer" style={{ height: virtualizer.getTotalSize() }}>
-          {virtualizer.getVirtualItems().map((vrow) => {
+        <div className="grid-sizer" style={{ height }}>
+          {rows.map((vrow) => {
             const item = rowItems[vrow.index]
             if (!item) return null
             if (item.kind === 'date-header') {
@@ -399,7 +427,7 @@ export default function FileListPanel({
                 <div
                   key={item.key}
                   data-index={vrow.index}
-                  ref={virtualizer.measureElement}
+                  ref={measure}
                   className="group-header"
                   style={{ transform: `translateY(${vrow.start}px)` }}
                 >
@@ -416,7 +444,7 @@ export default function FileListPanel({
                 <div
                   key={item.key}
                   data-index={vrow.index}
-                  ref={virtualizer.measureElement}
+                  ref={measure}
                   className={`flight-group-header${active ? ' flight-group-header--active' : ''}`}
                   style={{ transform: `translateY(${vrow.start}px)` }}
                 >
@@ -431,7 +459,7 @@ export default function FileListPanel({
               <div
                 key={item.key}
                 data-index={vrow.index}
-                ref={virtualizer.measureElement}
+                ref={measure}
                 className={`grid-row${item.flightPosition
                   ? ` grid-row--flight grid-row--flight-${item.flightPosition}`
                   : ''}${activeFlightRow ? ' grid-row--active-flight' : ''}`}

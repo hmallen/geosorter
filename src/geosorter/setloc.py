@@ -14,7 +14,7 @@ against the assigned coordinate's timezone (an undated file falls back to the fi
 mtime so it still leaves quarantine).
 
 Each capture is re-filed from ``_no-gps/…`` to ``<place>/<date>/`` with the same
-crash-safe, group-atomic **copy -> verify -> os.replace -> delete-last** discipline
+crash-safe, group-atomic **copy -> verify -> publish exclusively -> delete-last** discipline
 as :mod:`geosorter.retag` (the helpers are shared) — so a single coordinate fans out
 to one date folder per capture. Provenance becomes ``gps_source='manual'`` and the
 row flips to ``status='organized'``. Unknown / already-organized ids are skipped and
@@ -28,10 +28,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import config, db, derived, geocoder, pathing, tz_resolver
+from . import config, db, derived, geocoder, library_guard, pathing, repair_log, tz_resolver
 from .metadata import MetadataExtractor
 from .organize import _companion_dest, _strip
-from .retag import _RetagError, _cleanup, _relocate, _resolve_collision
+from .retag import _RetagError, _relocate, _resolve_collision
 
 
 @dataclass
@@ -84,6 +84,8 @@ def assign_locations(
     geonames = db.connect(cfg.geonames_db_path, integrity_check=False)
     report = AssignReport()
     try:
+        library_guard.check_bound(index, library)
+        repair_log.reconcile(index, library)
         geo = geocoder.reverse_geocode(
             geonames, lat, lon, cache_conn=index,
             feature_proximity_km=cfg.feature_proximity_km,
@@ -153,36 +155,29 @@ def _assign_one(index, library, geo, lat, lon, fid, extractor, progress, report,
     # `_assign_one` already ticked once per capture above. Passing it here would tick
     # per physically-moved file (primary + each companion), pushing the job's
     # `processed` past its `total` ("6 of 4").
-    moved = _relocate(index, pairs, None)
-
-    # One commit: the primary's files row (geo + provenance + status flip + new path),
-    # each companion's path, and every moves row's dest_path. dest_sha256 is unchanged.
-    index.execute(
-        "UPDATE files SET geonameid=?, place_string=?, lat=?, lon=?, "
-        "gps_source='manual', geocode_confidence=?, capture_ts_utc=?, "
-        "capture_ts_local=?, local_date=?, tz_ambiguous=?, status='organized', "
-        "no_gps_hidden=0, dest_path=?, filename=? WHERE id=?",
-        (geo.geonameid, geo.place_string, lat, lon, geo.geocode_confidence,
-         local.capture_ts_utc, local.capture_ts_local, local.local_date,
-         int(local.tz_ambiguous), new_primary_dest,
-         os.path.basename(_strip(new_primary_dest)), fid),
-    )
-    for old_dest, new_dest in pairs:
-        if old_dest != new_dest:
-            index.execute(
-                "UPDATE moves SET dest_path=? WHERE dest_path=?", (new_dest, old_dest)
-            )
-    for (old_comp_dest,), (_old, new_comp_dest) in zip(companions, pairs[1:]):
+    with _relocate(index, pairs, None) as moved:
+        # One commit: the primary's files row (geo + provenance + status flip + new path),
+        # each companion's path, and every moves row's dest_path. dest_sha256 is unchanged.
         index.execute(
-            "UPDATE file_companions SET dest_path=? WHERE primary_file_id=? AND dest_path=?",
-            (new_comp_dest, fid, old_comp_dest),
+            "UPDATE files SET geonameid=?, place_string=?, lat=?, lon=?, "
+            "gps_source='manual', geocode_confidence=?, capture_ts_utc=?, "
+            "capture_ts_local=?, local_date=?, tz_ambiguous=?, status='organized', "
+            "no_gps_hidden=0, dest_path=?, filename=? WHERE id=?",
+            (geo.geonameid, geo.place_string, lat, lon, geo.geocode_confidence,
+             local.capture_ts_utc, local.capture_ts_local, local.local_date,
+             int(local.tz_ambiguous), new_primary_dest,
+             os.path.basename(_strip(new_primary_dest)), fid),
         )
-    index.commit()
-
-    # Old copies deleted last (every new copy verified on disk first -> no data loss).
-    for old_dest, new_dest in pairs:
-        if old_dest != new_dest:
-            _cleanup(_strip(old_dest))
+        for old_dest, new_dest in pairs:
+            if old_dest != new_dest:
+                index.execute(
+                    "UPDATE moves SET dest_path=? WHERE dest_path=?", (new_dest, old_dest)
+                )
+        for (old_comp_dest,), (_old, new_comp_dest) in zip(companions, pairs[1:]):
+            index.execute(
+                "UPDATE file_companions SET dest_path=? WHERE primary_file_id=? AND dest_path=?",
+                (new_comp_dest, fid, old_comp_dest),
+            )
 
     # Invalidate the derived cache for the NEW library paths
     # (m-fix-stale-derived-cache-thumbnails): a promoted capture now occupies a dest that

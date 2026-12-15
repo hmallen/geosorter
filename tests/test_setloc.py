@@ -1,6 +1,5 @@
 """Tests for the assign-location engine (promote no-GPS quarantine -> organized)."""
 
-import os
 from pathlib import Path
 
 from geosorter import db, geonames_loader, organize, setloc

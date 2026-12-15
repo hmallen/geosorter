@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { mediaUrl, thumbUrl, previewUrl, posterUrl, videoUrl, listThumb, fetchInbox, framesUrl, fetchFrames, stitchUrl, fetchLibrary, fetchQuarantine, placeSearch, trackUrl, fetchTrack, fetchDuplicates, dismissDuplicates, setFavorite, setRepairNoGpsVisibility } from './api'
+import { mediaUrl, thumbUrl, previewUrl, posterUrl, videoUrl, listThumb, fetchInbox, framesUrl, fetchFrames, stitchUrl, fetchLibrary, fetchQuarantine, placeSearch, trackUrl, fetchTrack, fetchDuplicates, dismissDuplicates, setFavorite, setRepairNoGpsVisibility, repairDelete } from './api'
 
 describe('media URL builders', () => {
   it('encodes each segment (spaces, commas) but keeps slashes', () => {
@@ -331,5 +331,17 @@ describe('flight track', () => {
   it('throws on a non-OK response', async () => {
     const fetchFn = (async () => ({ ok: false, status: 500 }) as Response) as unknown as typeof fetch
     await expect(fetchTrack(7, fetchFn)).rejects.toThrow(/track fetch failed: 500/)
+  })
+})
+
+
+describe('repairDelete', () => {
+  it('ties the request to the status the user confirmed', async () => {
+    const send: typeof fetch = async (url, init) => {
+      expect(url).toBe('/api/repair/delete')
+      expect(JSON.parse(String(init?.body))).toEqual({ file_id: 9, expected_status: 'missing' })
+      return Response.json({ file_id: 9, deleted: [] })
+    }
+    expect(await repairDelete(send, 9, 'missing')).toEqual({ file_id: 9, deleted: [] })
   })
 })

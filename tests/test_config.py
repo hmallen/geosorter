@@ -113,7 +113,7 @@ def test_hugin_bin_dir_default_none(tmp_path):
 
 def test_hugin_bin_dir_override(tmp_path):
     cfg_path = tmp_path / "geosorter.toml"
-    cfg_path.write_text("hugin_bin_dir = 'C:\\\\Program Files\\\\Hugin\\\\bin'\n", encoding="utf-8")
+    cfg_path.write_text("hugin_bin_dir = 'C:\\Program Files\\Hugin\\bin'\n", encoding="utf-8")
     cfg = config.load(cfg_path)
     assert cfg.hugin_bin_dir == Path("C:\\Program Files\\Hugin\\bin")
 

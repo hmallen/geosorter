@@ -14,6 +14,7 @@ single implementation, called from both here and :mod:`geosorter.organize`.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import grouping, pathing
+from . import file_ops, grouping, pathing
 
 # Shared long-path prefix handling (single UNC-aware implementation).
 _strip = pathing.strip_long_prefix
@@ -89,12 +90,17 @@ def relocate_group(inbox: Path, primary: Path, companion_paths, matched_dest: st
         target = _dup_target(dup_root, inbox, src)
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.replace(src, target)  # atomic within the inbox volume
-        except OSError:
-            try:
-                shutil.move(str(src), str(target))  # cross-device fallback
-            except OSError as exc:
+            file_ops.publish_new(src, target)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
                 raise OSError(f"{src}: duplicate relocation failed: {exc}") from exc
+            digest = file_ops.stable_hash(src)
+            with file_ops.staging_file(target) as stage:
+                shutil.copy2(src, stage)
+                if file_ops.stable_hash(stage) != digest:
+                    raise file_ops.MediaConflict(f"Source changed while relocating {src}")
+                file_ops.publish_new(stage, target)
+            file_ops.remove_verified(src, target, digest)
     dup_root.mkdir(parents=True, exist_ok=True)
     line = (f"{datetime.now().isoformat(timespec='seconds')}\t{batch_id}\t"
             f"{primary}\t{matched_dest}\n")

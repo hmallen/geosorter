@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { featuresInBounds } from './viewport'
+import { featuresInBounds, panelFilesForMap } from './viewport'
 import type { BBox } from './clusters'
 import type { FeatureProps, LibraryFeature } from './types'
 
@@ -110,5 +110,23 @@ describe('featuresInBounds', () => {
       const fs = [feat(-175, 0, 'a'), feat(0, 0, 'b'), feat(175, 0, 'c')]
       expect(ids(featuresInBounds(fs, bounds))).toEqual(['a', 'b', 'c'])
     })
+  })
+})
+
+
+describe('panelFilesForMap', () => {
+  const inside = feat(-95, 35, 'inside')
+  const filtered = [inside, feat(-120, 35, 'outside')]
+  const bounds: BBox = [-100, 30, -90, 40]
+
+  it('keeps the filtered library available during startup and a basemap outage', () => {
+    expect(panelFilesForMap(filtered, null, true)).toBe(filtered)
+    expect(panelFilesForMap(filtered, null, false)).toBe(filtered)
+    expect(panelFilesForMap(filtered, bounds, false)).toBe(filtered)
+  })
+
+  it('resumes viewport filtering on recovery, including an empty viewport', () => {
+    expect(panelFilesForMap(filtered, bounds, true)).toEqual([inside])
+    expect(panelFilesForMap(filtered, [0, 0, 5, 5], true)).toEqual([])
   })
 })

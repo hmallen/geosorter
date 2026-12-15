@@ -280,6 +280,23 @@ def login_desktop(client, c):
     assert client.post("/api/desktop/session", json={"token": c.secret}).status_code == 200
 
 
+def test_desktop_compresses_ui_assets_before_library_setup(paths):
+    c = controller(paths)
+    spa = paths / "webui"
+    spa.mkdir()
+    data = b"map engine" * 2048
+    (spa / "map.js").write_bytes(data)
+    app = create_desktop_app(c, origin=ORIGIN, spa_dir=spa)
+    with TestClient(app, base_url=ORIGIN) as web:
+        assert c.library is None
+        compressed = web.get("/map.js", headers={"Accept-Encoding": "gzip"})
+        assert compressed.status_code == 200 and compressed.content == data
+        assert compressed.headers["content-encoding"] == "gzip"
+        plain = web.get("/map.js", headers={"Accept-Encoding": "identity"})
+        assert "content-encoding" not in plain.headers and plain.content == data
+    finish(c)
+
+
 def test_desktop_session_host_origin_and_diagnostics(paths):
     c = controller(paths)
     web = client(c)

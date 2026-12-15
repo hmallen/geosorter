@@ -18,7 +18,33 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 7  # v6->v7: content-hash video markers
+SCHEMA_VERSION = 8  # v8: destination-specific moves, owned staging paths, library identity
+
+_MOVES_TABLE = """
+CREATE TABLE IF NOT EXISTS moves (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id           INTEGER REFERENCES files(id),
+    batch_id          TEXT NOT NULL,
+    source_path       TEXT NOT NULL,
+    dest_path         TEXT NOT NULL,
+    source_sha256     TEXT NOT NULL,
+    dest_sha256       TEXT,
+    status            TEXT NOT NULL
+                      CHECK (status IN ('pending','copy_verified','source_deleted','failed','aborted')),
+    started_at        TEXT,
+    completed_at      TEXT,
+    partial_path      TEXT,
+    UNIQUE (source_path, source_sha256, dest_path)
+)
+"""
+
+_MOVE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_moves_batch ON moves(batch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_moves_sha_status ON moves(source_sha256, status)",
+    "CREATE INDEX IF NOT EXISTS idx_moves_dest_path ON moves(dest_path)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_moves_unfinished "
+    "ON moves(source_path, source_sha256) WHERE status IN ('pending', 'failed', 'copy_verified')",
+)
 
 _INDEX_SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -64,24 +90,25 @@ CREATE TABLE IF NOT EXISTS file_companions (
     companion_type  TEXT NOT NULL                    -- 'dng'|'lrf'|'srt'|'other'
 );
 CREATE INDEX IF NOT EXISTS idx_companions_primary ON file_companions(primary_file_id);
+CREATE INDEX IF NOT EXISTS idx_companions_dest_path ON file_companions(dest_path);
 
-CREATE TABLE IF NOT EXISTS moves (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_id       INTEGER REFERENCES files(id),
-    batch_id      TEXT NOT NULL,
-    source_path   TEXT NOT NULL,
-    dest_path     TEXT NOT NULL,
-    source_sha256 TEXT NOT NULL,
-    dest_sha256   TEXT,
-    status        TEXT NOT NULL
-                  CHECK (status IN ('pending','copy_verified','source_deleted','failed','aborted')),
-    started_at    TEXT,
-    completed_at  TEXT,
-    UNIQUE (source_path, source_sha256)
+CREATE TABLE IF NOT EXISTS repair_pending (
+    file_id         INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    dest_path       TEXT NOT NULL,
+    original_sha    TEXT NOT NULL,
+    accepted_sha    TEXT NOT NULL,
+    codec           TEXT,
+    width           INTEGER,
+    height          INTEGER,
+    duration_s      REAL
 );
-CREATE INDEX IF NOT EXISTS idx_moves_batch ON moves(batch_id);
-CREATE INDEX IF NOT EXISTS idx_moves_sha_status ON moves(source_sha256, status);
-CREATE INDEX IF NOT EXISTS idx_moves_dest_path ON moves(dest_path);
+
+CREATE TABLE IF NOT EXISTS library_identity (
+    singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
+    root_path         TEXT NOT NULL,
+    device            TEXT NOT NULL,
+    directory_id      TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS geocode_cache (
     lat_key            REAL NOT NULL,
@@ -267,6 +294,23 @@ def migrate_index_schema(conn: sqlite3.Connection) -> None:
     version stamp ahead of the actual columns. Cheap to re-run (a ``PRAGMA
     table_info`` read + no-op) for the many callers of ``init_index_schema``.
     """
+    # A repeated card path may carry the exact same SRT with a different video.
+    # Preserve the old batch and ids while allowing that second destination.
+    # Do all DDL and the version stamp under one SQLite write transaction.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    move_columns = {r[1] for r in conn.execute("PRAGMA table_info(moves)")}
+    if move_columns and "partial_path" not in move_columns:
+        conn.execute("ALTER TABLE moves RENAME TO moves_before_v8")
+        conn.execute(_MOVES_TABLE)
+        columns = ("id,file_id,batch_id,source_path,dest_path,source_sha256,"
+                   "dest_sha256,status,started_at,completed_at")
+        conn.execute(f"INSERT INTO moves({columns}) SELECT {columns} FROM moves_before_v8")
+        conn.execute("DROP TABLE moves_before_v8")
+    else:
+        conn.execute(_MOVES_TABLE)
+    for statement in _MOVE_INDEXES:
+        conn.execute(statement)
     existing = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
     for column, decl in _INDEX_MIGRATIONS.items():
         if column in existing:
@@ -289,9 +333,9 @@ def init_index_schema(conn: sqlite3.Connection) -> None:
         if version is not None and version > SCHEMA_VERSION:
             raise ValueError("This catalog requires a newer version of GeoSorter.")
     conn.executescript(_INDEX_SCHEMA)
-    _stamp_version(conn)
-    migrate_index_schema(conn)
-    conn.commit()
+    with conn:
+        _stamp_version(conn)
+        migrate_index_schema(conn)
 
 
 def init_geonames_schema(

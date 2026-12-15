@@ -8,10 +8,36 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
-    runs-on: windows-2025
+  media:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build FFmpeg and FFprobe from reviewed sources
+        run: python3 packaging/ffmpeg/build.py
+      - name: Rebuild from only the source package and compare both archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd output/release-build/ffmpeg
+          unzip -q GeoSorter-FFmpeg-*-source.zip -d "$RUNNER_TEMP/rebuild"
+          python3 "$RUNNER_TEMP/rebuild/build-scripts/build.py" --output "$RUNNER_TEMP/rebuilt"
+          (cd "$RUNNER_TEMP/rebuilt" && sha256sum -c "$GITHUB_WORKSPACE/output/release-build/ffmpeg/SHA256SUMS.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GeoSorter-media-and-source
+          path: output/release-build/ffmpeg/*.zip
+          if-no-files-found: error
+  build:
+    runs-on: windows-2025
+    needs: media
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: GeoSorter-media-and-source
+          path: output/release-build/ffmpeg
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
@@ -22,7 +48,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: uv sync --frozen --group release
-      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend ci --ignore-scripts
       - name: Prepare pinned media tools for tests
         shell: pwsh
         run: |
@@ -36,6 +62,36 @@ jobs:
       - run: npm --prefix frontend run test
       - run: npm --prefix frontend run lint
       - run: uv run --group release python packaging/build_release.py
+      - name: Verify exact draft assets and smoke checks
+        run: uv run --frozen python packaging/release_evidence.py output/releases --candidate-only --commit "${{ github.sha }}"
+      - name: Get v0.2.2 to create a disposable upgrade fixture
+        uses: actions/checkout@v4
+        with:
+          ref: a081c930a16f0898f5b357d5c86658baefe3077b
+          path: output/release-build/previous
+          sparse-checkout: src/geosorter
+          persist-credentials: false
+      - name: Exercise packaged desktop upgrade, playback, reopen and undo
+        run: uv run --frozen python packaging/check_windows_bundle.py output/releases --previous output/release-build/previous
+      - name: Assemble the Windows 11 test kit for the same candidate
+        run: uv run --frozen python packaging/make_windows_test_kit.py output/releases --commit "${{ github.sha }}"
+      - name: Check the test kit and packaged media files on the build host
+        shell: pwsh
+        run: |
+          $kits = @(Get-ChildItem output/desktop-qa -Filter '*.zip' -File)
+          if ($kits.Count -ne 1) { throw 'Expected one Windows test kit' }
+          $kit = $kits[0]
+          $digest = (Get-FileHash -LiteralPath $kit.FullName -Algorithm SHA256).Hash
+          $sum = Get-Content -LiteralPath ($kit.FullName + '.sha256')
+          if ($sum -ne "$digest  $($kit.Name)") { throw 'Wrong Windows test kit checksum' }
+          $folder = Join-Path $env:RUNNER_TEMP 'windows-kit'
+          Expand-Archive -LiteralPath $kit.FullName -DestinationPath $folder
+          & "$folder/Test-GeoSorter.ps1" -Phase CheckApp -Case Zip -AppDir "$PWD/output/release-build/dist/GeoSorter"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GeoSorter-Windows11-QA
+          path: output/desktop-qa/*.zip*
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: GeoSorter-windows-preview-candidate
@@ -53,6 +109,8 @@ jobs:
         with:
           name: GeoSorter-windows-preview-candidate
           path: artifacts
+      - name: Verify the downloaded candidate before drafting
+        run: python3 packaging/release_evidence.py artifacts --candidate-only --commit "${{ github.sha }}"
       - name: Create draft candidate release
         env:
           GH_TOKEN: ${{ github.token }}

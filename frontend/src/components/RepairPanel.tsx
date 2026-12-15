@@ -158,17 +158,17 @@ export default function RepairPanel({ busy, onClose, onChanged }: Props) {
   }
 
   async function deleteItem(item: RepairItem): Promise<void> {
-    if (busy) return
+    if (busy || item.status === 'unverified') return
     const what =
       item.status === 'missing'
-        ? `Remove the index entry for ${item.filename}? The file is already gone from disk.`
-        : `Permanently delete ${item.filename} (${fmtSize(item.size)}) from the library? ` +
+        ? `Remove the index entry for ${item.filename}? Any remaining companion files will stay on disk.`
+        : `Permanently delete ${item.filename} (${fmtSize(item.size)}) and its companion files? ` +
           'The server re-checks that it is still broken before deleting.'
     if (!window.confirm(what)) return
     setPendingId(item.id)
     setActionError(null)
     try {
-      await repairDelete(authFetch, item.id)
+      await repairDelete(authFetch, item.id, item.status)
       setItems((list) => list.filter((i) => i.id !== item.id))
       if (flow?.item.id === item.id) setFlow(null)
       onChanged()
@@ -238,7 +238,7 @@ export default function RepairPanel({ busy, onClose, onChanged }: Props) {
           {scan.checked} capture{scan.checked === 1 ? '' : 's'} checked —{' '}
           {items.length === 0
             ? 'no broken files found.'
-            : `${items.length} broken.`}
+            : `${items.length} to review.`}
           <button className="repair-btn" onClick={startScan} disabled={scanning}>
             Re-scan
           </button>
@@ -263,9 +263,14 @@ export default function RepairPanel({ busy, onClose, onChanged }: Props) {
                     {STATUS_LABELS[item.status]}
                   </span>
                 </span>
+                {item.status === 'unverified' && (
+                  <span className="repair-hint">
+                    Check the library connection and ffprobe, then scan again.
+                  </span>
+                )}
                 {item.status === 'zero-byte' && (
                   <span className="repair-hint">
-                    Nothing to recover — deleting is the only option.
+                    This file is empty. Check your backups before deleting it.
                   </span>
                 )}
                 {item.status === 'missing' && (
@@ -304,22 +309,24 @@ export default function RepairPanel({ busy, onClose, onChanged }: Props) {
                       ? 'Show in No GPS'
                       : 'Hide from No GPS'}
                 </button>
-                <button
-                  className="repair-btn"
-                  onClick={() => deleteItem(item)}
-                  disabled={busy || pendingId !== null}
-                  title={
-                    item.status === 'missing'
-                      ? 'Remove the stale index entry'
-                      : 'Delete the broken file from disk (re-verified server-side)'
-                  }
-                >
-                  {pendingId === item.id
-                    ? 'Working…'
-                    : item.status === 'missing'
-                      ? 'Remove entry'
-                      : 'Delete'}
-                </button>
+                {item.status !== 'unverified' && (
+                  <button
+                    className="repair-btn"
+                    onClick={() => deleteItem(item)}
+                    disabled={busy || pendingId !== null}
+                    title={
+                      item.status === 'missing'
+                        ? 'Remove the stale index entry'
+                        : 'Delete the broken file from disk (re-verified server-side)'
+                    }
+                  >
+                    {pendingId === item.id
+                      ? 'Working…'
+                      : item.status === 'missing'
+                        ? 'Remove entry'
+                        : 'Delete'}
+                  </button>
+                )}
               </div>
             </li>
           ))}

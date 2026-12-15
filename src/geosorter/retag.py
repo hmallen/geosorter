@@ -4,9 +4,9 @@ The user clicks the map to correct (or assign) an already-organized capture's
 location. ``retag_file`` re-geocodes the clicked coordinate, recomputes the
 destination from the file's **stored** ``capture_ts_utc`` against the new
 timezone, and moves the capture (primary + companions) to the new place/date
-folder with the same crash-safe **copy -> verify -> replace -> delete** discipline
-as :mod:`geosorter.move_engine` / :mod:`geosorter.undo` (never ``os.rename`` --
-``library_root`` may be a different volume). The ``files`` / ``file_companions`` /
+folder with the same crash-safe **copy -> verify -> publish exclusively -> delete** discipline
+as :mod:`geosorter.move_engine` / :mod:`geosorter.undo` (staging is on
+the destination volume). The ``files`` / ``file_companions`` /
 ``moves`` rows are updated in place (``dest_sha256`` is unchanged -- the bytes do
 not change), and the provenance becomes ``gps_source='manual'``.
 
@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import os
 import shutil
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config, db, derived, geocoder, move_engine, pathing, tz_resolver
+from . import config, db, derived, file_ops, geocoder, library_guard, pathing, repair_log, tz_resolver
 from .organize import _companion_dest, _strip
 
 
@@ -60,14 +61,12 @@ def _resolve_collision(index, file_id: int, dest_path: str) -> str:
 
     ``files.dest_path`` is ``UNIQUE``; re-filing onto a path another organized capture
     occupies would violate the constraint (and, worse, only after the bytes were
-    copied). Mirrors :func:`geosorter.organize._resolve_collision`, keyed on the file
+    copied). Mirrors the import suffix policy, keyed on the file
     id (our own row, still at the old path, never matches the new path). Disk presence
     is intentionally *not* consulted here — a new path already holding our own verified
     bytes is a legitimate resume that :func:`_relocate` accepts.
     """
-    final = _strip(dest_path)
-    prefix = dest_path[: len(dest_path) - len(final)]
-    stem, ext = os.path.splitext(final)
+    stem, ext = os.path.splitext(dest_path)
     candidate = dest_path
     n = 2
     while True:
@@ -76,7 +75,7 @@ def _resolve_collision(index, file_id: int, dest_path: str) -> str:
         ).fetchone()
         if row is None or row[0] == file_id:
             return candidate
-        candidate = f"{prefix}{stem}_{n}{ext}"
+        candidate = f"{stem}_{n}{ext}"
         n += 1
 
 
@@ -106,6 +105,8 @@ def retag_file(cfg, file_id: int, lat: float, lon: float, *, progress=None) -> R
     db.init_index_schema(index)
     geonames = db.connect(cfg.geonames_db_path, integrity_check=False)
     try:
+        library_guard.check_bound(index, library)
+        repair_log.reconcile(index, library)
         row = index.execute(
             "SELECT dest_path, filename, capture_ts_utc FROM files "
             "WHERE id=? AND status='organized'",
@@ -152,40 +153,32 @@ def retag_file(cfg, file_id: int, lat: float, lon: float, *, progress=None) -> R
             pairs.append((old_comp_dest, new_comp_dest))
 
         try:
-            moved = _relocate(index, pairs, progress)
+            with _relocate(index, pairs, progress) as moved:
+                # Update the index in one commit: the primary's files row (geo + provenance
+                # + new path), each companion's path, and every moves row's dest_path. The
+                # dest_sha256 stays as-is because the content is unchanged.
+                index.execute(
+                    "UPDATE files SET geonameid=?, place_string=?, lat=?, lon=?, "
+                    "gps_source='manual', capture_ts_local=?, local_date=?, dest_path=?, "
+                    "filename=? WHERE id=?",
+                    (geo.geonameid, geo.place_string, lat, lon,
+                     local.capture_ts_local, local.local_date, new_primary_dest,
+                     os.path.basename(_strip(new_primary_dest)), file_id),
+                )
+                for old_dest, new_dest in pairs:
+                    if old_dest != new_dest:
+                        index.execute(
+                            "UPDATE moves SET dest_path=? WHERE dest_path=?", (new_dest, old_dest)
+                        )
+                for (old_comp_dest,), (_old, new_comp_dest) in zip(companions, pairs[1:]):
+                    index.execute(
+                        "UPDATE file_companions SET dest_path=? WHERE primary_file_id=? AND dest_path=?",
+                        (new_comp_dest, file_id, old_comp_dest),
+                    )
         except _RetagError as err:
             report.status = "failed"
             report.error = str(err)
             return report
-
-        # Update the index in one commit: the primary's files row (geo + provenance
-        # + new path), each companion's path, and every moves row's dest_path. The
-        # dest_sha256 stays as-is because the content is unchanged.
-        index.execute(
-            "UPDATE files SET geonameid=?, place_string=?, lat=?, lon=?, "
-            "gps_source='manual', capture_ts_local=?, local_date=?, dest_path=?, "
-            "filename=? WHERE id=?",
-            (geo.geonameid, geo.place_string, lat, lon,
-             local.capture_ts_local, local.local_date, new_primary_dest,
-             os.path.basename(_strip(new_primary_dest)), file_id),
-        )
-        for old_dest, new_dest in pairs:
-            if old_dest != new_dest:
-                index.execute(
-                    "UPDATE moves SET dest_path=? WHERE dest_path=?", (new_dest, old_dest)
-                )
-        for (old_comp_dest,), (_old, new_comp_dest) in zip(companions, pairs[1:]):
-            index.execute(
-                "UPDATE file_companions SET dest_path=? WHERE primary_file_id=? AND dest_path=?",
-                (new_comp_dest, file_id, old_comp_dest),
-            )
-        index.commit()
-
-        # Group-atomic delete: every new copy is verified on disk, so removing the
-        # old copies last is safe (a crash here leaves harmless orphans, never loss).
-        for old_dest, new_dest in pairs:
-            if old_dest != new_dest:
-                _cleanup(_strip(old_dest))
 
         # Invalidate the derived cache (poster/thumb/preview/proxy/stitch) for BOTH the
         # vacated OLD paths and the freshly-written NEW paths
@@ -209,49 +202,52 @@ def retag_file(cfg, file_id: int, lat: float, lon: float, *, progress=None) -> R
         index.close()
 
 
-def _relocate(index, pairs, progress) -> int:
-    """Copy+verify every changed file to its new path (old copies left in place).
-
-    Returns the number of files physically copied. Idempotent by disk state: a new
-    path already present (with the verified content) is accepted as done. Raises
-    :class:`_RetagError` on a verify mismatch, a missing source, or a new path
-    occupied by *different* content (never clobbered).
-    """
+@contextmanager
+def _relocate(index, pairs, progress):
+    """Publish exclusively and keep both copies guarded through the catalog commit."""
     moved = 0
-    for old_dest, new_dest in pairs:
-        if old_dest == new_dest:
-            continue
-        old_s, new_s = _strip(old_dest), _strip(new_dest)
-        if progress is not None:
-            progress(f"  {os.path.basename(new_s)}")
-        sha = _stored_sha(index, old_dest) or move_engine.sha256_file(old_s)
-
-        if os.path.exists(new_s):
-            # Resume / our-own-copy: accept only when the bytes match the expected
-            # hash; otherwise the new path holds unrelated content -> never clobber.
-            if move_engine.sha256_file(new_s) != sha:
-                raise _RetagError(f"{new_s}: destination occupied by different content")
-            continue
-        if not os.path.exists(old_s):
-            raise _RetagError(f"{old_s}: source file missing")
-
-        partial = new_s + ".partial"
-        try:
-            os.makedirs(os.path.dirname(new_s), exist_ok=True)
-            shutil.copyfile(old_s, partial)
-        except OSError as err:
-            _cleanup(partial)
-            raise _RetagError(f"{new_s}: {err}") from err
-        if move_engine.sha256_file(partial) != sha:
-            _cleanup(partial)
-            raise _RetagError(f"{new_s}: verify mismatch after copy")
-        os.replace(partial, new_s)
-        moved += 1
-    return moved
-
-
-def _cleanup(path: str) -> None:
+    removals = []
+    targets = {os.path.normcase(_strip(new)) for _, new in pairs}
+    if len(targets) != len(pairs):
+        raise _RetagError("Duplicate relocation destinations for the same capture")
     try:
-        os.remove(path)
-    except OSError:
-        pass
+        for old, new in pairs:
+            if old == new:
+                continue
+            old_path, new_path = _strip(old), _strip(new)
+            if progress is not None:
+                progress(f"  {os.path.basename(new_path)}")
+            if index.execute(
+                "SELECT 1 FROM moves WHERE dest_path=? AND status<>'source_deleted' "
+                "UNION ALL SELECT 1 FROM repair_pending WHERE dest_path=? LIMIT 1",
+                (old, old),
+            ).fetchone():
+                raise _RetagError("Finish the interrupted import or repair before moving this capture.")
+            if index.execute(
+                "SELECT 1 FROM moves WHERE dest_path=? UNION ALL "
+                "SELECT 1 FROM files WHERE dest_path=? UNION ALL "
+                "SELECT 1 FROM file_companions WHERE dest_path=? LIMIT 1", (new, new, new)
+            ).fetchone():
+                raise _RetagError(f"Destination already assigned to another capture: {new_path}")
+            digest = _stored_sha(index, old) or file_ops.stable_hash(old_path)
+            if file_ops.lookup(new_path) is not None:
+                if file_ops.stable_hash(new_path) != digest:
+                    raise _RetagError(f"{new_path}: destination occupied by different content")
+            else:
+                with file_ops.staging_file(new_path) as stage:
+                    shutil.copyfile(old_path, stage)
+                    if file_ops.stable_hash(stage) != digest:
+                        raise _RetagError(f"{new_path}: verify mismatch after copy")
+                    file_ops.publish_new(stage, new_path)
+                moved += 1
+            if file_ops.lookup(old_path) is not None:
+                removals.append((old_path, new_path, digest))
+
+        with ExitStack() as stack:
+            guards = [stack.enter_context(file_ops.prepare_removal(*pair)) for pair in removals]
+            with index:
+                yield moved
+            for remove, pair in zip(guards, removals):
+                remove(*pair)
+    except OSError as exc:
+        raise _RetagError(str(exc)) from exc

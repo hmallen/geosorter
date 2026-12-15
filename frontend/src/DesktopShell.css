@@ -37,5 +37,4 @@
 .desktop-extra button { flex-shrink: 0; }
 .desktop-location { overflow-wrap: anywhere; }
 .desktop-footer { padding-top: 24px; border-top: 1px solid var(--border); margin-top: 40px; }
-.desktop-map-note { position: absolute; z-index: 5; top: calc(var(--toolbar-bottom, 80px) + 12px); left: 16px; max-width: min(440px, 65vw); padding: 12px 16px; border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: 14px; }
 @media (max-width: 600px) { .desktop-content { margin-top: 34px; } .desktop-steps { gap: 12px; } .desktop-extra { align-items: start; flex-direction: column; gap: 14px; } .desktop-path { flex-wrap: wrap; } .desktop-path > input { flex-basis: 100%; } }

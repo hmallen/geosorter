@@ -15,6 +15,14 @@ export function normalizeLon(lon: number): number {
   return ((((lon + 180) % 360) + 360) % 360) - 180
 }
 
+// Before the first map load or while the style is unavailable, browsing
+// still honors the active date and favorite filters supplied by the caller.
+export function panelFilesForMap(
+  visible: LibraryFeature[], bounds: BBox | null, available: boolean,
+): LibraryFeature[] {
+  return available && bounds ? featuresInBounds(visible, bounds) : visible
+}
+
 export function featuresInBounds(features: LibraryFeature[], bounds: BBox): LibraryFeature[] {
   const [west, south, east, north] = bounds
   // A raw span of a full turn or more means every longitude is on screen (zoomed

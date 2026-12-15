@@ -29,10 +29,9 @@ This module is the backend of the map UI's Repair panel:
   library original was never modified).
 * :func:`set_no_gps_visibility` — reversibly hide a broken capture from the
   No-GPS placement backlog without moving or deleting any media.
-* :func:`delete_broken` — delete a broken capture from disk (a 0-byte file has
-  nothing to recover) and prune its index rows. Re-probes on the server and
-  REFUSES a file that probes healthy, so the endpoint can never delete good
-  media.
+* :func:`delete_broken` — recheck confirmed corruption or an empty file and
+  compare the capture and companion hashes before explicit deletion. A missing
+  primary permits index cleanup only. Inconclusive probes leave files untouched.
 
 Everything untrunc touches lives under ``<library_root>/_repair/`` — a tree
 organize never scans (it reads the inbox only) and rescan never prunes (it walks
@@ -59,14 +58,14 @@ import urllib.request
 import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import certifi
 
-from . import config, db, pathing, rescan
+from . import config, db, file_ops, library_guard, pathing, repair_log, rescan
 from .derived import invalidate as invalidate_cache
-from .move_engine import sha256_file
 
 REPAIR_DIRNAME = "_repair"
 _BACKUPS = "backups"
@@ -215,6 +214,9 @@ def _smoke_test(exe: Path) -> None:
         )
 
 
+_WINDOWS = os.name == "nt"
+
+
 def install_untrunc(dest_dir: Path | str | None = None, *, force: bool = False,
                     on_bytes=None, fetch_json=None, fetch_to_file=None,
                     verify=None) -> InstallResult:
@@ -230,7 +232,7 @@ def install_untrunc(dest_dir: Path | str | None = None, *, force: bool = False,
     other platforms build untrunc from source, and a RuntimeError says so. The
     three network/exec seams are injectable for tests.
     """
-    if os.name != "nt":
+    if not _WINDOWS:
         raise RuntimeError(
             "install-untrunc only automates the Windows build; on this platform "
             "build untrunc from source: https://github.com/anthwlock/untrunc"
@@ -319,6 +321,7 @@ class ProbeResult:
     width: int | None = None
     height: int | None = None
     duration_s: float | None = None
+    invalid_media: bool = False  # ffprobe positively identified malformed data
 
 
 def _normalize_codec(name: str | None) -> str | None:
@@ -336,15 +339,13 @@ def _normalize_codec(name: str | None) -> str | None:
 def probe_file(path: str | Path) -> ProbeResult:
     """ffprobe ``path``: decodable? Plus codec/resolution/duration when it is.
 
-    Never raises on a bad file — a failure comes back as ``ok=False`` with the
-    last stderr line (the classifier greps it for ``moov atom not found``). A
-    missing ffprobe binary surfaces as an ``ok=False`` result too, so a scan
-    degrades to reporting rather than crashing the job.
+    A missing tool, timeout or I/O failure is inconclusive. Only an explicit
+    invalid-media code in ffprobe's structured output confirms corruption.
     """
     try:
         proc = subprocess.run(
             [
-                "ffprobe", "-v", "error",
+                "ffprobe", "-v", "error", "-show_error",
                 "-show_entries", "stream=codec_type,codec_name,width,height:format=duration",
                 "-of", "json", str(path),
             ],
@@ -358,7 +359,14 @@ def probe_file(path: str | Path) -> ProbeResult:
         # an earlier line than ffprobe's final "Invalid data found" summary, and
         # _classify greps for it.
         detail = err if err else f"ffprobe exit {proc.returncode}"
-        return ProbeResult(ok=False, error=detail[:500])
+        try:
+            failure = json.loads(proc.stdout or "{}")["error"]
+            # AVERROR_INVALIDDATA. Missing binaries, inaccessible drives and
+            # timeouts must never authorize a destructive repair operation.
+            invalid = proc.returncode != 0 and failure["code"] == -1094995529
+        except (KeyError, TypeError, ValueError):
+            invalid = False
+        return ProbeResult(ok=False, error=detail[:500], invalid_media=invalid)
     codec = width = height = duration = None
     try:
         payload = json.loads(proc.stdout or "{}")
@@ -377,8 +385,10 @@ def probe_file(path: str | Path) -> ProbeResult:
 
 
 def _classify(probe: ProbeResult) -> tuple[str, str | None]:
-    """Map a failed probe to the wire status: ``no-moov`` vs generic ``decode-error``."""
-    error = probe.error or "undecodable"
+    """Separate a confirmed media error from an inconclusive inspection."""
+    error = probe.error or "Unable to verify this video."
+    if not probe.invalid_media:
+        return "unverified", error
     if "moov atom not found" in error.lower():
         return "no-moov", error
     return "decode-error", error
@@ -400,7 +410,7 @@ class BrokenItem:
     dest_path: str  # stored (possibly \\?\-prefixed) form
     rel_path: str  # library-relative POSIX, for media URLs
     size: int
-    status: str  # 'zero-byte' | 'no-moov' | 'decode-error' | 'missing'
+    status: str  # 'zero-byte' | 'no-moov' | 'decode-error' | 'missing' | 'unverified'
     error: str | None = None
     hidden_from_no_gps: bool = False
 
@@ -463,10 +473,15 @@ def scan_broken(cfg, *, progress=None, probe_fn=None) -> ScanReport:
             rel_path=pathing.library_rel_key(cfg.library_root, dest_path),
             size=0, status="missing", hidden_from_no_gps=bool(no_gps_hidden),
         )
-        if not os.path.exists(path):
-            report.items.append(item)  # stale row — rescan's job; listed for visibility
+        try:
+            item.size = file_ops.stamp(path)[2]
+        except FileNotFoundError:
+            report.items.append(item)
+        except OSError as exc:
+            item.status = "unverified"
+            item.error = str(exc)
+            report.items.append(item)
         else:
-            item.size = os.path.getsize(path)
             if item.size == 0:
                 item.status = "zero-byte"
                 report.items.append(item)
@@ -717,16 +732,18 @@ def _work_name(file_id: int, filename: str) -> str:
 
 
 def _copy_with_progress(src: Path, dst: Path, on_bytes) -> None:
-    """Chunked copy via a temp sibling + atomic replace, reporting cumulative bytes."""
-    tmp = dst.with_name(dst.name + ".partial")
-    copied = 0
-    with open(src, "rb") as fin, open(tmp, "wb") as fout:
-        for block in iter(lambda: fin.read(_COPY_CHUNK), b""):
-            fout.write(block)
-            copied += len(block)
-            if on_bytes is not None:
-                on_bytes(copied)
-    os.replace(tmp, dst)
+    """Make an exclusive, byte-verified copy without overwriting prior work."""
+    with file_ops.staging_file(dst) as tmp:
+        copied = 0
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            for block in iter(lambda: fin.read(_COPY_CHUNK), b""):
+                fout.write(block)
+                copied += len(block)
+                if on_bytes is not None:
+                    on_bytes(copied)
+        if file_ops.stable_hash(src) != file_ops.stable_hash(tmp):
+            raise file_ops.MediaConflict(f"File changed while backing up {src}")
+        file_ops.publish_new(tmp, dst)
 
 
 def _find_untrunc_output(backups: Path, work_name: str) -> Path | None:
@@ -822,6 +839,10 @@ def run_repair(cfg, file_id: int, reference_id: int, *, progress=None,
 
     index = db.connect(cfg.index_db_path, integrity_check=False)
     try:
+        db.init_index_schema(index)
+        library_guard.check_bound(index, cfg.library_root)
+        if index.execute("SELECT 1 FROM repair_pending WHERE file_id=?", (file_id,)).fetchone():
+            raise ValueError("Finish the interrupted acceptance before starting another repair.")
         target = index.execute(
             "SELECT filename, dest_path FROM files WHERE id=?", (file_id,)
         ).fetchone()
@@ -862,7 +883,11 @@ def run_repair(cfg, file_id: int, reference_id: int, *, progress=None,
 
     # The safety copy untrunc will read. An earlier attempt's identical copy is
     # reused so a retry with a different reference skips the multi-GB re-copy.
-    if not (backup.is_file() and backup.stat().st_size == total):
+    if file_ops.lookup(backup) is not None:
+        if file_ops.stable_hash(backup) != file_ops.stable_hash(source):
+            result.error = "An existing backup differs from the library file. Both were preserved."
+            return result
+    else:
         _emit("backup", 0, total)
         _copy_with_progress(source, backup, lambda done: _emit("backup", done, total))
 
@@ -937,8 +962,8 @@ def accept_repair(cfg, file_id: int, *, probe_fn=None) -> dict:
     """Swap the verified ``_repair/fixed/`` output onto the capture's dest path.
 
     Re-probes the output first (a stale or hand-damaged file must never replace
-    library media), replaces the original in place (same volume — an atomic
-    rename), refreshes the row's content fields (``sha256`` — favorites and
+    library media), records the verified backup and pending replacement before
+    publishing, refreshes the row's content fields (``sha256`` — favorites and
     duplicate detection key on it — plus codec/width/height/duration), and
     invalidates the derived cache so the placeholder poster regenerates from the
     repaired bytes. The pre-repair original REMAINS in ``_repair/backups/``.
@@ -950,30 +975,69 @@ def accept_repair(cfg, file_id: int, *, probe_fn=None) -> dict:
     index = db.connect(cfg.index_db_path)
     try:
         db.init_index_schema(index)
+        library_guard.check_bound(index, cfg.library_root)
         row = index.execute(
-            "SELECT filename, dest_path FROM files WHERE id=?", (file_id,)
+            "SELECT f.filename, f.dest_path, m.dest_sha256, m.status FROM files f "
+            "LEFT JOIN moves m ON m.file_id=f.id AND f.dest_path=m.dest_path WHERE f.id=?",
+            (file_id,),
         ).fetchone()
         if row is None:
             raise ValueError(f"unknown file id {file_id}")
-        filename, dest_path = row
-
-        _, fixed_dir = _repair_dirs(cfg)
-        fixed = fixed_dir / _work_name(file_id, filename)
-        if not fixed.is_file():
+        filename, dest_path, logged, status = row
+        if status is not None and status != "source_deleted":
+            raise ValueError("Finish the interrupted import before accepting this repair.")
+        dest = Path(_strip(dest_path))
+        backups, fixed_dir = _repair_dirs(cfg)
+        work = _work_name(file_id, filename)
+        fixed, backup = fixed_dir / work, backups / work
+        pending = index.execute(
+            "SELECT dest_path, original_sha, accepted_sha FROM repair_pending WHERE file_id=?",
+            (file_id,),
+        ).fetchone()
+        if pending and pending[0] != dest_path:
+            raise ValueError("Capture moved during repair. The backup was preserved.")
+        # Re-enter after a crash either before publication or between publication
+        # and the database update. An absent original requires a recorded intent.
+        current = file_ops.stable_hash(dest) if file_ops.lookup(dest) is not None else None
+        published = bool(pending and current == pending[2])
+        candidate = dest if published else fixed
+        if not candidate.is_file():
             raise ValueError("no repaired file is awaiting acceptance for this capture")
-        probe = probe_fn(fixed)
+        sha = file_ops.stable_hash(candidate)
+        probe = probe_fn(candidate)
         if not probe.ok:
             raise ValueError(f"repaired file failed verification: {probe.error}")
+        if file_ops.stable_hash(candidate) != sha or (pending and sha != pending[2]):
+            raise ValueError("Repair output changed during verification.")
 
-        sha = sha256_file(fixed)
-        os.replace(fixed, _strip(dest_path))
-        index.execute(
-            "UPDATE files SET sha256=?, codec=?, width=?, height=?, duration_s=?, "
-            "no_gps_hidden=0 "
-            "WHERE id=?",
-            (sha, probe.codec, probe.width, probe.height, probe.duration_s, file_id),
-        )
-        index.commit()
+        original = pending[1] if pending else logged or current
+        if not original or (not published and current != original and not (pending and current is None)):
+            raise ValueError("The library original changed. Both versions were preserved.")
+        if file_ops.lookup(backup) is None and current == original:
+            _copy_with_progress(dest, backup, None)
+        if file_ops.lookup(backup) is None or file_ops.stable_hash(backup) != original:
+            raise ValueError("The original backup is missing or changed. Both versions were preserved.")
+
+        if not pending:
+            with index:
+                index.execute(
+                    "INSERT INTO repair_pending(file_id, dest_path, original_sha, accepted_sha, "
+                    "codec, width, height, duration_s) VALUES (?,?,?,?,?,?,?,?)",
+                    (file_id, dest_path, original, sha, probe.codec, probe.width,
+                     probe.height, probe.duration_s),
+                )
+        if not published:
+            if current is not None:
+                file_ops.remove_verified(dest, backup, original)
+            try:
+                file_ops.publish_new(fixed, dest)
+            except OSError:
+                if file_ops.lookup(dest) is None:
+                    _copy_with_progress(backup, dest, None)
+                raise
+            if file_ops.stable_hash(dest) != sha:
+                raise ValueError("Published repair changed. The backup was preserved.")
+        repair_log.finish(index, file_id)
     finally:
         index.close()
 
@@ -1000,8 +1064,11 @@ def discard_repair(cfg, file_id: int) -> dict:
     """
     index = db.connect(cfg.index_db_path, integrity_check=False)
     try:
+        db.init_index_schema(index)
+        library_guard.check_bound(index, cfg.library_root)
         row = index.execute(
-            "SELECT filename FROM files WHERE id=?", (file_id,)
+            "SELECT f.filename, f.dest_path, p.file_id FROM files f LEFT JOIN repair_pending p "
+            "ON p.file_id=f.id WHERE f.id=?", (file_id,)
         ).fetchone()
     finally:
         index.close()
@@ -1012,8 +1079,15 @@ def discard_repair(cfg, file_id: int) -> dict:
     work_name = _work_name(file_id, row[0])
     removed: list[str] = []
     stale = _find_untrunc_output(backups, work_name)
-    for path in (fixed_dir / work_name, backups / work_name,
-                 *((stale,) if stale is not None else ())):
+    if row[2] is not None:
+        raise ValueError("Finish the interrupted acceptance before discarding a repair.")
+    backup, original = backups / work_name, Path(_strip(row[1]))
+    if backup.is_file() and original.is_file():
+        digest = file_ops.stable_hash(backup)
+        if file_ops.stable_hash(original) == digest:
+            file_ops.remove_verified(backup, original, digest)
+            removed.append(backup.name)
+    for path in (fixed_dir / work_name, *((stale,) if stale is not None else ())):
         if path.is_file():
             path.unlink(missing_ok=True)
             removed.append(path.name)
@@ -1049,64 +1123,106 @@ def set_no_gps_visibility(cfg, file_id: int, hidden: bool) -> dict:
     return {"file_id": file_id, "hidden": hidden}
 
 
-def delete_broken(cfg, file_id: int, *, probe_fn=None) -> dict:
-    """Delete a BROKEN capture from disk and prune its index rows.
+def delete_broken(cfg, file_id: int, *, probe_fn=None, expected_status=None) -> dict:
+    """Handle an explicit deletion in Repair, failing closed on uncertain input.
 
-    Server-side re-verification is the safety contract: the file is deleted only
-    when it is currently missing, 0 bytes, or fails ffprobe — a file that probes
-    healthy raises :class:`ValueError` and nothing is touched, so this endpoint
-    can never delete good media no matter what the client sends. Companions
-    (e.g. a stranded ``.SRT``) are deleted with their capture, any repair work
-    files are cleaned up, and the index rows are pruned exactly like
-    :mod:`geosorter.rescan` does.
+    An absent primary authorizes index cleanup only. For a present capture,
+    require fresh evidence of corruption or a zero-byte file and verify the
+    entire group against the catalog before deleting anything.
     """
     probe_fn = probe_fn if probe_fn is not None else probe_file
     index = db.connect(cfg.index_db_path)
+    deleted = []
     try:
         db.init_index_schema(index)
+        version = index.execute("PRAGMA data_version").fetchone()[0]
+        library_guard.check_bound(index, cfg.library_root)
+        if index.execute("SELECT 1 FROM repair_pending WHERE file_id=?", (file_id,)).fetchone():
+            raise ValueError("Finish the interrupted acceptance before deleting this capture.")
         row = index.execute(
-            "SELECT filename, media_type, dest_path, batch_id FROM files WHERE id=?",
+            "SELECT filename, media_type, dest_path, batch_id, status, sha256 FROM files WHERE id=?",
             (file_id,),
         ).fetchone()
         if row is None:
             raise ValueError(f"unknown file id {file_id}")
-        filename, media_type, dest_path, batch_id = row
+        filename, media_type, dest_path, batch_id, status, original_sha = row
+        if status != "quarantined":
+            raise ValueError("Only quarantined files can be deleted through Repair.")
         companions = [
-            r[0]
-            for r in index.execute(
-                "SELECT dest_path FROM file_companions WHERE primary_file_id=?",
-                (file_id,),
+            r[0] for r in index.execute(
+                "SELECT dest_path FROM file_companions WHERE primary_file_id=?", (file_id,)
             )
         ]
+        members = {}
+        for member in [dest_path, *companions]:
+            library_guard.check_member(cfg.library_root, member)
+            moves = index.execute(
+                "SELECT status, dest_sha256 FROM moves WHERE dest_path=?", (member,)
+            ).fetchall()
+            if moves and (len(moves) != 1 or moves[0][0] != "source_deleted"):
+                raise ValueError("Resolve the incomplete import before deleting this capture.")
+            if member == dest_path and moves and moves[0][1] != original_sha:
+                raise ValueError("The logged video hash differs from the catalog. Nothing deleted.")
+            members[member] = moves[0][1] if moves else original_sha if member == dest_path else None
 
         path = Path(_strip(dest_path))
-        if path.is_file():
-            size = path.stat().st_size
-            if size > 0:
-                if media_type != "video":
-                    raise ValueError(
-                        "refusing to delete: only zero-byte photos are deletable here"
-                    )
-                probe = probe_fn(path)
-                if probe.ok:
-                    raise ValueError(
-                        "refusing to delete: the file probes healthy on disk"
-                    )
+        before = file_ops.stamp(path) if file_ops.lookup(path) is not None else None
+        if before is None:
+            state = "missing"
+        elif before[2] == 0:
+            state = "zero-byte"
+        elif media_type != "video":
+            raise ValueError("Only empty photos are deletable through Repair.")
+        else:
+            probe = probe_fn(path)
+            if probe.ok:
+                raise ValueError("Refusing to delete a file that probes healthy on disk.")
+            state, error = _classify(probe)
+            if state == "unverified":
+                raise ValueError(f"Could not verify corruption. Check ffprobe and the drive. {error}")
+        if expected_status is not None and expected_status != state:
+            raise ValueError("The file changed since the scan. Scan again before continuing.")
 
-        deleted: list[str] = []
-        for target in (path, *(Path(_strip(c)) for c in companions)):
-            if target.is_file():
-                target.unlink()
-                deleted.append(target.name)
-        rescan.prune_capture(index, file_id, dest_path, companions, batch_id)
+        with ExitStack() as stack:
+            removals = []
+            if state == "missing":
+                expected_root = library_guard.identify(index, cfg.library_root)
+            else:
+                for name, digest in members.items():
+                    target = Path(_strip(name))
+                    if name == dest_path:
+                        signature = before
+                    elif file_ops.lookup(target) is None:
+                        continue
+                    else:
+                        signature = file_ops.stamp(target)
+                    if not digest:
+                        raise ValueError(f"No verified import hash for {target.name}. Nothing deleted.")
+                    remove = stack.enter_context(file_ops.prepare_discard(target, signature, digest))
+                    removals.append((target, remove))
+
+            with index:
+                index.execute("BEGIN IMMEDIATE")
+                if index.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise ValueError("Catalog changed during verification. Scan again.")
+                library_guard.check_bound(index, cfg.library_root)
+                rescan.prune_capture(index, file_id, dest_path, companions, batch_id, commit=False)
+                if state == "missing":
+                    if file_ops.lookup(path) is not None:
+                        raise ValueError("File reappeared during cleanup. Scan again.")
+                    library_guard.check_prune(index, cfg.library_root, expected_root)
+                for target, remove in reversed(removals):
+                    remove()
+                    deleted.append(target.name)
     finally:
         index.close()
 
-    backups, fixed_dir = _repair_dirs(cfg)
-    work_name = _work_name(file_id, filename)
-    stale = _find_untrunc_output(backups, work_name)
-    for leftover in (backups / work_name, fixed_dir / work_name,
-                     *((stale,) if stale is not None else ())):
-        leftover.unlink(missing_ok=True)
+    if deleted:
+        backups, fixed_dir = _repair_dirs(cfg)
+        work_name = _work_name(file_id, filename)
+        stale = _find_untrunc_output(backups, work_name)
+        # A backup may be the only remaining pre-repair original.
+        for leftover in (fixed_dir / work_name, *((stale,) if stale is not None else ())):
+            leftover.unlink(missing_ok=True)
     _invalidate_rel(cfg, pathing.library_rel_key(cfg.library_root, dest_path))
     return {"file_id": file_id, "deleted": deleted}

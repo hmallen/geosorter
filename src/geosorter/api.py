@@ -75,6 +75,7 @@ import json
 import logging
 import math
 import sqlite3
+import sys
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -85,6 +86,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette.responses import FileResponse, Response
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 from . import (
@@ -94,6 +96,11 @@ from . import (
 from .jobs import JobManager, WorkerBusy
 
 logger = logging.getLogger("geosorter.api")
+
+# When Chrome cancels a video request, a Windows Proactor transport can raise
+# WinError 10054 before detaching from its server. Even with all jobs finished,
+# wait_closed() then never returns. Scope the selector to our HTTP loop.
+HTTP_LOOP = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
 
 # Ceiling on /api/track points: an SRT has one fix per frame (30-60/s — tens of
 # thousands for a long clip); a map polyline reads the same at a few hundred.
@@ -234,6 +241,12 @@ class RepairFileRequest(BaseModel):
     file_id: int
 
 
+class RepairDeleteRequest(RepairFileRequest):
+    """Preserve the distinction between removing a row and deleting files."""
+
+    expected_status: str | None = None
+
+
 class RepairNoGpsVisibilityRequest(BaseModel):
     """Body of the reversible broken-file No-GPS visibility action."""
 
@@ -336,6 +349,15 @@ def _relpath(dest_path: str, *roots: Path) -> str:
         [str(r) for r in roots],
     )
     return stripped.name
+
+
+def web_assets(directory: Path) -> GZipMiddleware:
+    """Share static compression between serve and the desktop setup shell.
+
+    Keep this off the API so video byte ranges remain seekable.
+    """
+    assets = StaticFiles(directory=directory, html=True, check_dir=False)
+    return GZipMiddleware(assets, minimum_size=1024, compresslevel=5)
 
 
 def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, token_store=None) -> FastAPI:
@@ -1032,7 +1054,7 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
                 },
             )
 
-    def _repair_sync_call(fn, file_id: int) -> dict:
+    def _repair_sync_call(fn, file_id: int, **kwargs) -> dict:
         """Run one synchronous repair step, mapping ValueError to a clean 4xx.
 
         An unknown id is a 404; every other refusal (no output awaiting
@@ -1040,8 +1062,8 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
         carrying the human-readable reason.
         """
         try:
-            return fn(cfg, file_id)
-        except ValueError as exc:
+            return fn(cfg, file_id, **kwargs)
+        except (ValueError, OSError) as exc:
             if "unknown file id" in str(exc):
                 raise HTTPException(status_code=404, detail="unknown file")
             raise HTTPException(
@@ -1062,10 +1084,10 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
         return _repair_sync_call(repair.discard_repair, req.file_id)
 
     @app.post("/api/repair/delete", dependencies=[Depends(require_admin)])
-    def repair_delete(req: RepairFileRequest) -> dict:
+    def repair_delete(req: RepairDeleteRequest) -> dict:
         """Delete a broken capture from disk + prune its rows (server re-verifies)."""
         _repair_sync_guard(req.file_id)
-        return _repair_sync_call(repair.delete_broken, req.file_id)
+        return _repair_sync_call(repair.delete_broken, req.file_id, expected_status=req.expected_status)
 
     @app.post(
         "/api/repair/no-gps-visibility", dependencies=[Depends(require_admin)]
@@ -1222,6 +1244,6 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
     # mounted when the build directory exists, so B6 alone serves a bare API.
     spa = Path(spa_dir) if spa_dir is not None else Path(__file__).parent / "webui"
     if spa.is_dir():
-        app.mount("/", StaticFiles(directory=str(spa), html=True), name="spa")
+        app.mount("/", web_assets(spa), name="spa")
 
     return app

@@ -116,7 +116,8 @@ export interface RepairItem {
   // zero-byte: nothing to recover (suggest delete). no-moov: a truncated DJI
   // recording untrunc can usually rebuild. decode-error: other corruption.
   // missing: the row is stale (Rescan clears it).
-  status: 'zero-byte' | 'no-moov' | 'decode-error' | 'missing'
+  // unverified: the tool or drive failed. No destructive actions are available.
+  status: 'zero-byte' | 'no-moov' | 'decode-error' | 'missing' | 'unverified'
   error: string | null
   path: string // library-relative POSIX path (still under _no-gps/)
   hidden_from_no_gps: boolean // excluded from placement backlog, still listed in Repair

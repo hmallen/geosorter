@@ -309,7 +309,7 @@ def _render_report(report: BatchReport, dry_run: bool) -> None:
             "— local wall-clock occurs twice; double-check if exact time matters"
         )
     if not dry_run:
-        click.echo(f"  undo log: {report.organized + report.quarantined} move(s) recorded in the index DB")
+        click.echo(f"  undo log: {report.organized + report.quarantined} capture(s) recorded in the index DB")
     if report.aborted:
         click.echo("  ABORTED after a verify/IO failure — remaining sources left untouched:")
         for failure in report.failures:
@@ -362,15 +362,21 @@ def clear_derived_cache(config_path: str | None) -> None:
 def verify_library(config_path: str | None) -> None:
     """Recompute library hashes to detect post-move bit-rot."""
     cfg = config.load(config_path)
-    report = _verify_library(cfg)
+    try:
+        report = _verify_library(cfg)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"verify-library: checked {report.checked}, ok {report.ok}")
     for missing in report.missing:
         click.echo(f"  MISSING: {missing}")
     for mismatch in report.mismatched:
         click.echo(f"  MISMATCH: {mismatch}")
-    if report.missing or report.mismatched:
+    for path in report.incomplete:
+        click.echo(f"  INCOMPLETE CATALOG ENTRY: {path}")
+    if report.missing or report.mismatched or report.incomplete:
         raise click.ClickException(
-            f"{len(report.missing)} missing, {len(report.mismatched)} mismatched"
+            f"{len(report.missing)} missing, {len(report.mismatched)} mismatched, "
+            f"{len(report.incomplete)} incomplete"
         )
 
 
@@ -386,10 +392,10 @@ def undo(config_path: str | None, batch_id: str | None, yes: bool) -> None:
     try:
         target = batch_id or latest_batch_id(conn)
         if target is None:
-            click.echo("Nothing to undo: the move log is empty.")
+            click.echo("Nothing to undo. No reversible moves were found.")
             return
         n = conn.execute(
-            "SELECT COUNT(*) FROM moves WHERE batch_id=?", (target,)
+            "SELECT COUNT(*) FROM moves WHERE batch_id=? AND status<>'aborted'", (target,)
         ).fetchone()[0]
     finally:
         conn.close()
@@ -410,7 +416,7 @@ def undo(config_path: str | None, batch_id: str | None, yes: bool) -> None:
 
 def _render_undo_report(report: UndoReport) -> None:
     if report.nothing_to_undo:
-        click.echo("Nothing to undo: the move log is empty.")
+        click.echo("Nothing to undo. No reversible moves were found.")
         return
     click.echo(f"Undo batch {report.batch_id}")
     click.echo(f"  restored:  {report.restored}")
@@ -419,21 +425,21 @@ def _render_undo_report(report: UndoReport) -> None:
     if report.conflicts:
         click.echo(
             f"  conflicts: {len(report.conflicts)} "
-            "(inbox path occupied by different content — skipped):"
+            "(changed inbox or library file, kept both versions):"
         )
         for c in report.conflicts:
             click.echo(f"    ! {c}")
     if report.failures:
         click.echo(
             f"  failures:  {len(report.failures)} "
-            "(reverse-copy verify failed — left in the library):"
+            "(could not safely restore these files):"
         )
         for failure in report.failures:
             click.echo(f"    ! {failure}")
-    if report.conflicts or report.failures:
+    if report.conflicts or report.failures or report.missing:
         raise click.ClickException(
-            f"{len(report.conflicts)} conflict(s), {len(report.failures)} failure(s); "
-            "some files were not restored."
+            f"Some files could not be restored. {len(report.conflicts)} conflict(s), "
+            f"{len(report.failures)} failure(s), {report.missing} missing."
         )
 
 
@@ -822,7 +828,7 @@ def serve(config_path: str | None, host: str | None, port: int) -> None:
             "Use only on a trusted network."
         )
     click.echo(f"geosorter serving on http://{bind}:{port}")
-    uvicorn.run(api.create_app(cfg), host=bind, port=port)
+    uvicorn.run(api.create_app(cfg), host=bind, port=port, loop=api.HTTP_LOOP)
 
 
 # Shared long-path prefix handling (single UNC-aware implementation).
