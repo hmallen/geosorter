@@ -156,6 +156,16 @@ def ffmpeg_build_info():
     return "\n".join(reports) + "\n" + (tools / "README.txt").read_text(encoding="utf-8")
 
 
+def compile_installer(bundle, version, iscc):
+    """Compile the installer from the exact folder used for the portable ZIP."""
+    if not iscc.is_file():
+        installer = download(next(item for item in MANIFEST["artifacts"] if item["name"] == "inno"))
+        subprocess.run([str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/PORTABLE=1",
+                        "/NOICONS", f"/DIR={BUILD / 'inno'}"], check=True)
+    subprocess.run([str(iscc), f"/DAppVersion={version}", f"/DBundleDir={bundle}",
+                    str(ROOT / "packaging/GeoSorter.iss")], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
@@ -222,11 +232,7 @@ def main():
             shutil.copy2(archive_path(artifact), release)
     shutil.make_archive(str(release / f"GeoSorter-{__version__}-windows-x64"), "zip", bundle.parent, bundle.name)
     iscc = args.iscc or Path(shutil.which("ISCC") or BUILD / "inno/ISCC.exe")
-    if not iscc.is_file():
-        installer = CACHE / "innosetup-6.7.3.exe"
-        subprocess.run([str(installer), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/PORTABLE=1",
-                        "/NOICONS", f"/DIR={BUILD / 'inno'}"], check=True)
-    subprocess.run([str(iscc), f"/DAppVersion={__version__}", f"/DBundleDir={bundle}", str(ROOT / "packaging/GeoSorter.iss")], check=True)
+    compile_installer(bundle, __version__, iscc)
     write_template(release)
     print(f"Candidate artifacts: {release}")
 

@@ -120,6 +120,75 @@ def test_draft_alone_never_passes_distribution(draft):
         release.check_distribution(root, root / release.TEMPLATE, root / "absent.zip", pins=pins)
 
 
+@pytest.fixture
+def signing(draft, monkeypatch):
+    import sys
+
+    root, pins = draft
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    monkeypatch.setitem(sys.modules, "release_evidence", release)
+    spec = importlib.util.spec_from_file_location("sign_candidate", SCRIPT.parent / "sign_candidate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (root.parent / "pyproject.toml").write_text('[project]\nversion = "1.2.3"')
+    module.ROOT = root.parent
+    module.BUILD = root.parent / "build"
+    module.RELEASE = root.parent / "signed"
+    module.UNSIGNED = root
+    module.check_candidate = lambda path, commit: release.check_candidate(path, pins=pins, commit=commit)
+    module.write_template = lambda path: release.write_template(path, pins=pins)
+    monkeypatch.setenv("WINDOWS_SIGNING_CERT_SUBJECT", "test publisher")
+    return module
+
+
+def test_sign_only_the_verified_app_then_its_rebuilt_installer(signing):
+    calls = []
+    setup = signing.RELEASE / "GeoSorter-1.2.3-windows-x64-Setup.exe"
+
+    def sign(target, version):
+        assert version == "1.2.3"
+        calls.append(target)
+        if target == "Application":
+            (signing.BUILD / "signing/GeoSorter/GeoSorter.exe").write_bytes(b"signed app")
+        else:
+            assert setup.read_bytes() == b"rebuilt"
+            setup.write_bytes(b"signed installer")
+
+    def compile_installer(bundle, version, iscc):
+        assert (bundle / "GeoSorter.exe").read_bytes() == b"signed app"
+        assert (bundle / "release-manifest.json").read_bytes() == (signing.RELEASE / "release-manifest.json").read_bytes()
+        setup.write_bytes(b"rebuilt")
+        calls.append("rebuild")
+
+    signing.sign = sign
+    signing.compile_installer = compile_installer
+    with pytest.raises(ValueError, match="commit"):
+        signing.repackage("b" * 40)
+    signing.repackage("a" * 40)
+    assert calls == ["Application", "rebuild", "Installer"]
+    record = signing.check_candidate(signing.RELEASE, commit="a" * 40)
+    assert record["candidate_sha256"][setup.name] == sha(b"signed installer")
+    assert all(check["status"] == "PENDING" for check in record["checks"].values())
+    with zipfile.ZipFile(signing.RELEASE / "GeoSorter-1.2.3-windows-x64.zip") as app:
+        assert app.read("GeoSorter/GeoSorter.exe") == b"signed app"
+        assert json.loads(app.read("GeoSorter/release-manifest.json"))["authenticode"] == {
+            "publisher_sha256": sha(b"test publisher"), "app_sha256": sha(b"signed app"),
+        }
+    with pytest.raises(ValueError, match="unsigned"):
+        signing.UNSIGNED = signing.RELEASE
+        signing.repackage("a" * 40)
+
+
+@pytest.mark.parametrize("entry", ["other/tool.exe", "GeoSorter/../bad", "GeoSorter/file:stream",
+                                   "GeoSorter/CON", r"GeoSorter/sub\..\bad", "GeoSorter/dir. /bad"])
+def test_signing_rejects_ambiguous_archive_paths(signing, entry):
+    archive = signing.ROOT / "ambiguous.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(entry, b"data")
+    with pytest.raises(ValueError, match="ZIP path"):
+        signing.unpack(archive, signing.BUILD)
+
+
 @pytest.mark.parametrize(
     "asset",
     [

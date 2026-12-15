@@ -157,7 +157,7 @@ catalog; restoration is manual using the saved backup after closing GeoSorter.
 
 ## Release acceptance record
 
-The workflow creates a draft. Each review applies to the exact installer,
+Only the tag workflow creates a draft. Each review applies to the exact installer,
 ZIP, manifest, FFmpeg build information and upstream source archives in a
 single build. A rebuild requires a new review. See the [current FFmpeg
 review and test results](ffmpeg-redistribution.md), the [earlier 0.2.3
@@ -189,10 +189,51 @@ $env:PATH = "$tools/exiftool;$tools/ffmpeg/bin;$env:PATH"
 uv run --frozen python packaging/check_windows_bundle.py output/releases --previous $previous
 ```
 
+### Sign the 0.2.3 candidate for internal testing
+
+Dispatch `windows-preview.yml` on `codex/geosorter-0.2.3-fixes` with
+`sign=true`. The optional `media_run_id` reuses a previous run's two
+FFmpeg archives after checking both pinned hashes. Leave it blank for
+two fresh media builds. Review the exact SHA and the successful build
+before approving the `windows-signing` environment as `hmallen`. Keep
+the deployment policy limited to this branch. A manual branch dispatch
+creates no release or tag. A later tag build makes different files.
+
+The Microsoft Entra application also used for TipTune has a dedicated
+federated credential for `repo:hmallen/geosorter:environment:windows-signing`,
+issuer `https://token.actions.githubusercontent.com` and audience
+`api://AzureADTokenExchange`. Keep the client and tenant IDs, signing endpoint,
+account and profile names, and exact certificate subject in the environment
+variables referenced by the workflow. Only the signing job requests OIDC.
+It signs GeoSorter.exe, compiles Setup from that folder and signs Setup.
+Both files must pass Authenticode, publisher and timestamp verification.
+The bundled third-party tools retain their original bytes.
+
+The signed files leave the runner only in an encrypted one-day artifact.
+The Windows maintainer uses PowerShell 7.4+ and Git for Windows with OpenSSL 3.
+For first setup or rotation only, run `$recipient = ./packaging/Candidate-Transfer.ps1 -NewRecipient`.
+Set the environment variable `WINDOWS_KIT_RECIPIENT` in GitHub to
+`$recipient.PublicCertificate` and retain `$recipient.RecipientId` locally.
+Only the creating Windows user can unlock the transfer key stored under
+`%LOCALAPPDATA%\GeoSorterBuild`. This key is separate from Azure signing.
+
+In a clean checkout at the approved revision, with a fresh output directory,
+use the signed run ID and the recipient ID from setup. Check the hashes against
+the signing log and run the packaged desktop checks above on the signed assets.
+
+```powershell
+gh run download $runId -n GeoSorter-signed-encrypted -D output/release-build
+./packaging/Candidate-Transfer.ps1 -RecipientId $recipientId -EncryptedFile output/release-build/GeoSorter-signed.cms -OutputZip output/release-build/signed.zip
+Expand-Archive output/release-build/signed.zip output/releases
+$revision = git rev-parse HEAD
+uv run --frozen python packaging/release_evidence.py output/releases --candidate-only --commit $revision
+```
+
 ### Prepare Windows 11 acceptance
 
-The workflow uploads `GeoSorter-Windows11-QA` separately from release
-assets. To create the kit for a clean build locally, use
+Ordinary unsigned builds upload `GeoSorter-Windows11-QA` separately from release
+assets. For a signed candidate, use the decrypted files above and the pinned
+tools prepared earlier. To create the kit locally, use
 
 ```powershell
 uv run --frozen python packaging/make_windows_test_kit.py output/releases --commit $revision
@@ -243,4 +284,5 @@ do not publish anything or decide legal compliance. Before authorizing a
 release, confirm that the draft includes both matching source archives,
 clear download directions, the notices and the checksums. Keep the source
 available alongside distributed packages at no additional charge and
-verify the downloads as a recipient. The preview remains unsigned.
+verify the downloads as a recipient. Check both signatures again on the
+exact files chosen for distribution.

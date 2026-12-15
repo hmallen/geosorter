@@ -146,6 +146,12 @@ def candidate(directory, *, pins=None):
             "ZIP and external manifests differ",
         )
         _require(bundle.getinfo("GeoSorter/GeoSorter.exe").file_size > 0, "Missing application")
+        if "authenticode" in manifest:
+            signed = manifest["authenticode"]
+            _require(re.fullmatch(r"[a-f0-9]{64}", signed["publisher_sha256"]), "Invalid publisher digest")
+            with bundle.open("GeoSorter/GeoSorter.exe") as stream:
+                _require(hashlib.file_digest(stream, "sha256").hexdigest() == signed["app_sha256"],
+                         "Signed application digest differs from ZIP")
         runtime = _zip_hashes(bundle, "GeoSorter/_internal/tools/ffmpeg/")
         _require(runtime == expected, "Packaged FFmpeg binaries or notices differ from sources")
     for kind in ("ffmpeg-source", "exiftool-source"):

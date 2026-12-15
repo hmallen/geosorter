@@ -3,7 +3,9 @@
 **For internal testing only.** A kit labeled `rehearsal` came from a modified
 checkout. Use it to practice the steps. Only evidence from the exact clean
 `candidate` under review can support a release. Never transfer results to a
-different build. The installer and app are unsigned.
+different build. For a signed candidate, expect a valid timestamped signature
+on Setup and on GeoSorter.exe with the same publisher. Unsigned practice
+builds are labeled during verification.
 
 Use a disposable, licensed Windows 11 x64 snapshot with a standard user and
 Chrome as the default browser. Keep personal media, cloud sync and production
@@ -20,12 +22,15 @@ pristine snapshot for each of **Installer**, **Zip** and **Upgrade**.
    as `C:\QA\kit`. Retain the archive and checksum.
 2. Open a standard Windows PowerShell window in the extracted kit. Run
    the commands below. Set `$case` to the scenario name each time.
-   Verify checks every candidate, guide and media file in `kit.json`.
+   Verify checks every candidate, guide and media file in `kit.json`. For
+   signed builds it checks Setup's publisher and timestamp. CheckApp checks
+   the installed or extracted GeoSorter.exe hash, publisher and timestamp.
+   Allow Windows to validate the certificate chain before offline tests.
    Prepare checks the environment and makes working copies in a new folder.
    Verify machine cleanliness manually too. Store aliases and programs
    outside PATH can give misleading results.
 3. Stop on any unexpected error. Keep the machine's security settings intact.
-   If unsigned files or scripts are blocked, record the blocker. A tester
+   If Windows blocks any files or scripts, record the blocker. A tester
    can also compare SHA-256 values in `kit.json` manually, create the two
    empty folders below and copy all five files from `media` into the inbox.
    Do not use that original folder as the app's inbox.

@@ -22,6 +22,19 @@ function Assert-Digest([string]$Path, [string]$Expected) {
         throw ('Checksum mismatch for ' + [IO.Path]::GetFileName($Path))
     }
 }
+function Assert-Publisher([string]$Path, [string]$Expected) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+        throw ('Expected a valid timestamped signature on ' + [IO.Path]::GetFileName($Path))
+    }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $subject = [Text.Encoding]::UTF8.GetBytes($signature.SignerCertificate.Subject)
+        $actual = [BitConverter]::ToString($hash.ComputeHash($subject)).Replace('-', '')
+        if ($actual -ne $Expected) { throw 'Unexpected signing publisher' }
+    } finally { $hash.Dispose() }
+    Write-Output ('Verified signature, timestamp and publisher on ' + [IO.Path]::GetFileName($Path))
+}
 function Get-KitPath([string]$Base, [string]$Name) {
     if ($Name -match '(^|/)\.\.?(/|$)|[:\\]' -or [IO.Path]::IsPathRooted($Name)) {
         throw 'Invalid relative file path'
@@ -56,6 +69,13 @@ foreach ($item in $record.candidate_sha256.PSObject.Properties) {
     if ($kit.hashes.('candidate/' + $item.Name) -ne $item.Value) { throw 'Incorrect candidate checksums' }
 }
 if ($kit.source -ne $record.ffmpeg_build_materials.file) { throw 'Wrong source archive' }
+$signed = $manifest.PSObject.Properties.Name -contains 'authenticode'
+if ($signed) {
+    $installer = "GeoSorter-$($kit.version)-windows-x64-Setup.exe"
+    Assert-Publisher (Get-KitPath $candidate $installer) $manifest.authenticode.publisher_sha256
+} else {
+    Write-Output 'Unsigned candidate. This kit cannot verify a signed release.'
+}
 Write-Output ("GeoSorter {0} | {1} | {2}" -f $kit.version, $kit.kind, $kit.git_commit)
 Write-Output ("App ZIP SHA-256 " + $kit.hashes.('candidate/' + $kit.app_zip))
 Write-Output ("Checked {0} kit files. Manual acceptance remains pending." -f $entries.Count)
@@ -107,6 +127,11 @@ if ($Phase -eq 'CheckApp') {
         throw 'Missing GeoSorter.exe. For ZIP use -AppDir with its extracted folder.'
     }
     Assert-Digest (Join-Path $AppDir 'release-manifest.json') $kit.hashes.'candidate/release-manifest.json'
+    if ($signed) {
+        $application = Join-Path $AppDir 'GeoSorter.exe'
+        Assert-Digest $application $manifest.authenticode.app_sha256
+        Assert-Publisher $application $manifest.authenticode.publisher_sha256
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead((Get-KitPath $candidate $kit.source))
     try {

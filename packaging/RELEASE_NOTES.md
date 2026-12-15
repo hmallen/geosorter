@@ -31,5 +31,5 @@ source archives, build scripts, configuration and license notices. Verify it
 with the included SHA256SUMS.txt. For ExifTool use Image-ExifTool-13.59.tar.gz.
 Extract the application ZIP into a fresh folder when upgrading.
 
-This unsigned candidate requires clean-machine acceptance and review of its
+This candidate requires clean-machine acceptance and review of its
 exact files before sharing. See docs/windows-preview-release.md.
