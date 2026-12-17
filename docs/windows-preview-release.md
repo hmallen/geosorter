@@ -157,18 +157,90 @@ catalog; restoration is manual using the saved backup after closing GeoSorter.
 
 ## Release acceptance record
 
-Only the tag workflow creates a draft. Each review applies to the exact installer,
+Each review applies to the exact installer,
 ZIP, manifest, FFmpeg build information and upstream source archives in a
 single build. A rebuild requires a new review. See the [current FFmpeg
 review and test results](ffmpeg-redistribution.md), the [earlier 0.2.3
 rehearsal](windows-preview-validation-0.2.3.md) and the [historical 0.2.0
 record](windows-preview-validation.md). Earlier results do not certify a new build.
 
-### Build and test a draft
+### Keep the signed 0.2.3 files together
+
+Use the [signed candidate at `1115c82`](ffmpeg-redistribution.md#signed-023-candidate)
+for the Windows tests. **Do not tag that build commit.** Its old workflow
+would rebuild the packages. The [candidate pin](../.github/windows-candidates/v0.2.3.json)
+records the full build commit and the SHA-256 of its original `SHA256SUMS.txt`.
+The checksum file covers the other seven assets, including the blank template.
+
+The local folder `output/desktop-qa/0.2.3-1115c82/` holds the original kit,
+the eight assets in `candidate/` and the separate `review-2026-12-17/` folder.
+Use the working `acceptance.json` in that review folder to retain the technical
+source check. Keep the original template in the kit and candidate unchanged.
+Keep the kit, logs, installer inventory and completed record private.
+
+From the updated checkout on Windows with Git and PowerShell 7, run these
+local checks. The first verifies the eight files, including both timestamped
+publisher signatures. The second also requires a completed record. It will
+fail until all seven outstanding Windows checks pass. Neither uploads files.
+
+```powershell
+$qa = 'output/desktop-qa/0.2.3-1115c82'
+$record = "$qa/review-2026-12-17/acceptance.json"
+uv run --frozen python packaging/promote_candidate.py check v0.2.3 "$qa/candidate"
+uv run --frozen python packaging/promote_candidate.py check v0.2.3 "$qa/candidate" --evidence $record
+```
+
+### Stage the accepted files before tagging
+
+Only after acceptance and authorization to create a draft, use a clean,
+pushed checkout containing the [verification workflow](../.github/workflows/windows-release.yml).
+Record its full `git rev-parse HEAD` as the intended tag target. The signed
+build must be its ancestor. The verifier rejects changes to application and
+build inputs except for the promotion tools, release notes and the exact
+reviewed lockfile. That lockfile updates the development dependency
+`semver` from 6.3.1 to 6.3.2. All 22 production web files built from it
+matched the signed ZIP byte for byte.
+
+With GitHub CLI authenticated for `hmallen/geosorter`, the maintainer can
+then run this **local draft creation** command once.
+
+```powershell
+uv run --frozen python packaging/promote_candidate.py stage v0.2.3 "$qa/candidate" --evidence $record
+```
+
+Staging refuses an existing tag or release. It checks a private copy of
+the eight files and the complete record, uploads those files to an unpublished
+prerelease draft and downloads them again for comparison. Keep the acceptance
+comment in the draft notes intact. It records both commits, the checksum pin,
+the tag, and a decision and digest for each check. Reviewer names and evidence
+stay local. If an upload or check fails, stop and inspect the draft. The
+tool never overwrites assets or deletes a partial draft.
+
+When authorized to tag, use that same target commit. A `v*` tag runs only
+the verifier. It downloads the existing draft, checks its target and receipt,
+and independently verifies the asset hashes, sources, manifest and signatures.
+It uses [GitHub's release list](https://docs.github.com/en/rest/releases/releases#list-releases)
+with push access to see drafts. All release API calls on a tag are reads.
+The workflow cannot substitute a new build and has no publication step.
+
+Before any separate publication decision, check out the tag and compare the
+current draft with the private evidence again. The tag job sees only the
+maintainer's receipt. Run these commands from the same checkout with the
+local record, using a fresh download folder.
+
+```powershell
+$download = Join-Path $env:TEMP ("geosorter-draft-" + [guid]::NewGuid())
+uv run --frozen python packaging/promote_candidate.py download v0.2.3 $download
+uv run --frozen python packaging/promote_candidate.py verify-tag v0.2.3 $download --evidence $record
+```
+
+Stop on any discrepancy. A different build needs a new pin and review.
+
+### Build and test a new candidate
 
 Start with a clean checkout. Use a fresh `output/releases` folder for a new
 version and retain older packages separately. The builder generates
-`acceptance-template.json` alongside `SHA256SUMS.txt`. Verify the draft with
+`acceptance-template.json` alongside `SHA256SUMS.txt`. Verify the candidate with
 
 ```powershell
 $revision = git rev-parse HEAD
@@ -197,7 +269,7 @@ FFmpeg archives after checking both pinned hashes. Leave it blank for
 two fresh media builds. Review the exact SHA and the successful build
 before approving the `windows-signing` environment as `hmallen`. Keep
 the deployment policy limited to this branch. A manual branch dispatch
-creates no release or tag. A later tag build makes different files.
+creates no release or tag. Tag verification never runs the signing job.
 
 The Microsoft Entra application also used for TipTune has a dedicated
 federated credential for `repo:hmallen/geosorter:environment:windows-signing`,
@@ -249,7 +321,7 @@ cannot support distribution approval.
 
 ### Review before sharing
 
-Copy `acceptance-template.json` outside the draft folder. For each row below,
+Copy `acceptance-template.json` outside the candidate folder. For each row below,
 record `status` as `PASS` only after the check succeeds. Fill in `reviewer`
 and `evidence` with the tester and a result or a reference to retained evidence.
 Keep the shipped manifest and blank template unchanged.

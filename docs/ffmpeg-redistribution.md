@@ -1,15 +1,52 @@
 # Windows FFmpeg redistribution review
 
-**December 15, 2026 · Engineering review · Distribution on hold**
+**December 17, 2026 · Engineering review · Distribution on hold**
 
 | Build | Finding | Release decision |
 | --- | --- | --- |
+| Signed [0.2.3 candidate](https://github.com/hmallen/geosorter/commit/1115c820b05f67ac66681456241b434340aebdd0) | The source ZIP reproduced both archives offline. All 19 FFmpeg runtime files match the installer and portable ZIP. | The [technical source check](#signed-023-candidate) passed for this build. Seven Windows acceptance checks remain open. |
 | Withdrawn [GeoSorter 0.2.2](https://github.com/hmallen/geosorter/tree/v0.2.2) | The installer and ZIP contain the same Gyan essentials build. Complete matching sources and build scripts were not found with the release. | The project removed the downloads on December 15. The source question remains open for existing copies. |
-| GeoSorter 0.2.3 rehearsal | The replacement media tools, their notices and the complete source package reproduced byte for byte. Both application packages contain the reviewed files. | The technical source check passed for these hashes. This unsigned rehearsal came from a modified checkout. Repeat the checks on the clean candidate before [Windows acceptance](windows-preview-release.md#release-acceptance-record). |
+| Earlier 0.2.3 rehearsal | The replacement tools, notices and source package reproduced byte for byte. | This unsigned rehearsal came from a modified checkout. Its hashes below are historical. |
 
 This review covers the bundled FFmpeg programs. It does not certify legal
 compliance, patent rights or unrelated dependencies. The optional untrunc
 download is separate from these packages.
+
+## Signed 0.2.3 candidate
+
+On December 17 the source review was repeated for the [signed build](https://github.com/hmallen/geosorter/actions/runs/49612518159).
+The installer and application ZIP contain the same 2,812 files by relative
+path, size and SHA-256, including the timestamped executable. Both Authenticode
+signatures were valid. The comparison read the installer without running it.
+
+| Signed candidate file | SHA-256 |
+| --- | --- |
+| Setup | `a831ff4510cb383a880a364d7743336052ed1eed72738d219aba39f7e2ee200a` |
+| Application ZIP | `e6dd681dc186e8c1c979b1212179f767ba3c0c18b4f673b2fd27886ab807b71d` |
+| GeoSorter.exe | `b11a5552045f6416e94d45374cd150f227632c3074fcf697c7af89933883ebaa` |
+| SHA256SUMS.txt | `111302e0d650d2ba2a816dc1d5ed794ad5814e0d356268184dc9c2f7e379dbcb` |
+| Windows 11 kit | `9b761f46ce6b1087c9ea5da6719f84abaa9219b57a53c599ce6bb60d933f3718` |
+
+The rebuild used the candidate's own source ZIP, its included scripts and
+four pinned upstream archives with the cached Docker toolchain and networking
+disabled. The reproduced source ZIP and Windows tools ZIP matched the reviewed
+digests in [dependencies.json](../packaging/dependencies.json). Both tools
+and the 17 accompanying files matched the reproduced runtime. The source ZIP
+had no patches. The linked libraries, licenses, build flags and DLL imports
+matched the [reviewed configuration](#what-the-023-tools-include).
+
+All 510 files in the Windows ExifTool distribution matched the pinned
+upstream ZIP with the documented launcher rename. All 246 library files
+in the ExifTool 13.59 source archive matched after line-ending normalization.
+The Windows distribution includes its own platform-specific Perl entry
+script and Strawberry Perl license archive.
+
+Local evidence lives under
+`output/desktop-qa/0.2.3-1115c82/review-2026-12-17/`, outside the immutable
+candidate. The working record credits only the corresponding-source check.
+Keep the sources, checksums and notices with these exact files. Complete
+the [Windows acceptance checks](windows-preview-release.md#review-before-sharing)
+before distribution. The withdrawn 0.2.2 build has a separate source question.
 
 ## Distribution approach
 
@@ -102,7 +139,7 @@ versions and DLL lists. Its inventory binds all 19 runtime files to their
 hashes. The [third-party notices](../packaging/THIRD_PARTY_NOTICES.md)
 and [release notes](../packaging/RELEASE_NOTES.md) name the source asset.
 
-## Verification and limits
+## Earlier rehearsal verification and limits
 
 - Built for Windows x64 on Linux under WSL. Independent compilations using
   different job counts matched. Extracting just the source ZIP and rebuilding
@@ -163,7 +200,8 @@ The last archive contains both file inventories and an optional read-only
 installer comparison tool with its source and dependency lockfile. All of
 these generated files are excluded from Git.
 
-These hashes identify local evidence only. The [workflow](../.github/workflows/windows-preview.yml)
-builds a separate test kit and creates drafts on tags. It does not publish a
-release or grant acceptance. Rebuild from the reviewed clean commit, repeat
-the checks against its exact files and retain the signed-off record separately.
+These hashes identify the earlier local rehearsal only. The [preview workflow](../.github/workflows/windows-preview.yml)
+builds candidates separately from [tag verification](../.github/workflows/windows-release.yml).
+For the signed build, follow the [staging procedure](windows-preview-release.md#stage-the-accepted-files-before-tagging)
+to keep both source archives with the tested binaries. Retain the completed
+review separately. Neither workflow publishes a release.

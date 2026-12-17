@@ -11,15 +11,13 @@ on:
         description: Optional prior run with the reviewed FFmpeg pair (both hashes must match)
         type: string
         required: false
-  push:
-    tags: ['v*']
   pull_request:
-    paths: ['src/**', 'frontend/**', 'tests/**', 'packaging/**', 'pyproject.toml', 'uv.lock', '.github/workflows/windows-preview.yml']
+    paths: ['src/**', 'frontend/**', 'tests/**', 'packaging/**', 'pyproject.toml', 'uv.lock', '.github/workflows/windows-*.yml', '.github/windows-candidates/**']
 permissions:
   contents: read
 jobs:
   media:
-    if: ${{ !inputs.media_run_id }}
+    if: ${{ github.ref_type != 'tag' && !inputs.media_run_id }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -43,7 +41,9 @@ jobs:
   build:
     runs-on: windows-2025
     needs: media
-    if: ${{ !cancelled() && (needs.media.result == 'success' || (needs.media.result == 'skipped' && inputs.media_run_id != '')) }}
+    if: >-
+      !cancelled() && github.ref_type != 'tag' &&
+      (needs.media.result == 'success' || (needs.media.result == 'skipped' && inputs.media_run_id != ''))
     permissions:
       contents: read
       actions: read
@@ -91,7 +91,7 @@ jobs:
       - run: npm --prefix frontend run test
       - run: npm --prefix frontend run lint
       - run: uv run --group release python packaging/build_release.py
-      - name: Verify exact draft assets and smoke checks
+      - name: Verify unsigned build assets and smoke checks
         run: uv run --frozen python packaging/release_evidence.py output/releases --candidate-only --commit "${{ github.sha }}"
       - name: Get v0.2.2 to create a disposable upgrade fixture
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -181,22 +181,3 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-  draft:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: GeoSorter-windows-preview-candidate
-          path: artifacts
-      - name: Verify the downloaded candidate before drafting
-        run: python3 packaging/release_evidence.py artifacts --candidate-only --commit "${{ github.sha }}"
-      - name: Create draft candidate release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" artifacts/* --draft --prerelease --title "GeoSorter $RELEASE_TAG Windows preview candidate" --notes-file packaging/RELEASE_NOTES.md

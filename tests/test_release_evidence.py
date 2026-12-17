@@ -109,6 +109,207 @@ def draft(tmp_path, monkeypatch):
     return root, pins
 
 
+@pytest.fixture
+def promotion(draft, monkeypatch):
+    """Use the real release verifier and a tiny synthetic signed payload. Never contact GitHub."""
+    import sys
+    from types import SimpleNamespace
+
+    directory, pins = draft
+    monkeypatch.setitem(sys.modules, "release_evidence", release)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    spec = importlib.util.spec_from_file_location("promote_candidate", SCRIPT.parent / "promote_candidate.py")
+    promote = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(promote)
+    checkout = release.ROOT
+    (checkout / "packaging/dependencies.json").write_text(json.dumps({"artifacts": pins}))
+    (checkout / "packaging/RELEASE_NOTES.md").write_text("Source download instructions")
+    (checkout / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
+    manifest = directory / "release-manifest.json"
+    data = json.loads(manifest.read_bytes())
+    data["authenticode"] = {"app_sha256": sha(b"test"), "publisher_sha256": sha(b"publisher")}
+    manifest.write_text(json.dumps(data))
+    app = directory / "GeoSorter-1.2.3-windows-x64.zip"
+    with zipfile.ZipFile(app) as z:
+        files = {name: z.read(name) for name in z.namelist()}
+    files["GeoSorter/release-manifest.json"] = manifest.read_bytes()
+    with zipfile.ZipFile(app, "w") as z:
+        for name, payload in files.items():
+            z.writestr(name, payload)
+    release.write_template(directory)
+    record = release.check_candidate(directory)
+    for row in record["checks"].values():
+        row.update(status="PASS", reviewer="private tester", evidence="private log")
+    evidence = checkout / "completed.json"
+    evidence.write_text(json.dumps(record))
+    pin = {"build_commit": "a" * 40, "checksums_sha256": release.digest(directory / "SHA256SUMS.txt"),
+           "reviewed_lock_blob": "f" * 40}
+    folder = checkout / ".github/windows-candidates"
+    folder.mkdir(parents=True)
+    (folder / "v1.2.3.json").write_text(json.dumps(pin))
+    target = "b" * 40
+    args = ("v1.2.3", target, pin)
+    calls, drafts, uploads = [], [], {}
+
+    def run(cmd, *, check, input=None, stdout=None):
+        assert check
+        if cmd[0] == "pwsh":
+            assert Path(cmd[cmd.index("-Application") + 1]).read_bytes() == b"test"
+            assert Path(cmd[cmd.index("-Installer") + 1]).read_bytes() == b"installer"
+            calls.append("verify signatures")
+        elif cmd[:3] == ["gh", "release", "create"]:
+            assert "--draft" in cmd and "--prerelease" in cmd and "--clobber" not in cmd
+            assert cmd[cmd.index("--target") + 1] == target
+            assert b"private" not in input and b"Source download instructions" in input
+            assets = []
+            for key, path in enumerate(map(Path, cmd[-8:]), 1):
+                uploads[key] = path.read_bytes()
+                assets.append({"name": path.name, "id": key, "state": "uploaded",
+                               "digest": "sha256:" + sha(uploads[key])})
+            drafts.append({"tag_name": cmd[3], "target_commitish": target, "body": input.decode(),
+                           "draft": True, "prerelease": True, "assets": assets})
+            calls.append("create draft")
+        else:
+            assert cmd[:2] == ["gh", "api"] and "GET" in cmd
+            asset = next(part for part in cmd if "/releases/assets/" in part)
+            stdout.write(uploads[int(asset.split("/")[-1])])
+
+    def query(cmd):
+        assert cmd[:2] == ["gh", "api"] and "GET" in cmd
+        if any("/git/matching-refs/" in part for part in cmd):
+            return b"[]"
+        assert "--paginate" in cmd and "--slurp" in cmd
+        return json.dumps([[], drafts]).encode()
+
+    promote.git = lambda *args: ""
+    promote.subprocess = SimpleNamespace(run=run, check_output=query)
+    return SimpleNamespace(tool=promote, directory=directory, args=args, evidence=evidence,
+                           calls=calls, drafts=drafts, uploads=uploads, output=checkout / "runner")
+
+
+def test_stage_and_verify_tag_use_only_the_eight_signed_files(promotion):
+    p = promotion
+    p.tool.stage(p.directory, p.evidence, *p.args)
+    p.tool.download(p.output, *p.args)
+    p.tool.verify_download(p.output, *p.args)
+    assert p.calls == ["verify signatures", "create draft", "verify signatures", "verify signatures"]
+    assert {f.name: f.read_bytes() for f in (p.output / "assets").iterdir()} == {
+        f.name: f.read_bytes() for f in p.directory.iterdir()
+    }
+    with pytest.raises(ValueError, match="not be replaced"):
+        p.tool.stage(p.directory, p.evidence, *p.args)
+    assert p.calls.count("create draft") == 1
+
+
+def test_promotion_refuses_pending_and_even_a_self_consistent_rebuild(promotion):
+    p = promotion
+    with pytest.raises(ValueError, match="Missing acceptance"):
+        p.tool.stage(p.directory, p.directory / release.TEMPLATE, *p.args)
+    (p.directory / "GeoSorter-1.2.3-windows-x64-Setup.exe").write_bytes(b"rebuilt")
+    release.write_template(p.directory)
+    with pytest.raises(ValueError, match="Wrong signed checksum"):
+        p.tool.stage(p.directory, p.evidence, *p.args)
+    assert not p.drafts
+
+
+def test_local_recheck_compares_the_receipt_to_private_results(promotion):
+    p = promotion
+    p.tool.stage(p.directory, p.evidence, *p.args)
+    p.tool.download(p.output, *p.args)
+    p.tool.verify_download(p.output, *p.args, evidence=p.evidence)
+    record = json.loads(p.evidence.read_bytes())
+    record["checks"][release.CHECKS[0]]["evidence"] = "a different result"
+    p.evidence.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="differs from local acceptance"):
+        p.tool.verify_download(p.output, *p.args, evidence=p.evidence)
+
+
+def test_stage_requires_committed_inputs_and_refuses_an_existing_tag(promotion, monkeypatch):
+    p = promotion
+    p.tool.git = lambda *args: "?? .github/workflows/windows-release.yml"
+    with pytest.raises(ValueError, match="clean release checkout"):
+        p.tool.stage(p.directory, p.evidence, *p.args)
+    p.tool.git = lambda *args: ""
+    monkeypatch.setattr(p.tool, "api", lambda path, **kw: [] if path.startswith("releases")
+                        else [{"ref": "refs/tags/v1.2.3"}])
+    with pytest.raises(ValueError, match="before pushing the tag"):
+        p.tool.stage(p.directory, p.evidence, *p.args)
+    assert not p.drafts
+
+
+@pytest.mark.parametrize("change", ["absent", "published", "target", "receipt", "pending", "extra",
+                                     "missing", "digest", "changed_download"])
+def test_tag_refuses_incomplete_or_wrong_draft(promotion, change):
+    p = promotion
+    p.tool.stage(p.directory, p.evidence, *p.args)
+    draft = p.drafts[0]
+    if change == "absent":
+        p.drafts.clear()
+    elif change == "published":
+        draft["draft"] = False
+    elif change == "target":
+        draft["target_commitish"] = "c" * 40
+    elif change == "receipt":
+        draft["body"] = "no acceptance"
+    elif change == "pending":
+        draft["body"] = draft["body"].replace("PASS", "PENDING", 1)
+    elif change == "extra":
+        draft["assets"].append(dict(draft["assets"][0], name="qa.zip"))
+    elif change == "missing":
+        draft["assets"].pop()
+    elif change == "digest":
+        draft["assets"][0]["digest"] = "sha256:" + "0" * 64
+    else:
+        p.uploads[1] = b"changed in transfer"
+    with pytest.raises(ValueError):
+        p.tool.download(p.output, *p.args)
+    assert p.calls.count("create draft") == 1
+
+
+def test_release_target_allows_reviewed_lock_but_no_app_drift(promotion):
+    tool = promotion.tool
+    tag, target, pin = promotion.args
+    changes = ["frontend/package-lock.json"]
+    results = {"HEAD": target, "refs/tags/v1.2.3^{commit}": target,
+               f"{target}:frontend/package-lock.json": pin["reviewed_lock_blob"]}
+
+    def git(command, *args):
+        if command == "merge-base":
+            return pin["build_commit"]
+        if command == "diff":
+            return "\n".join(changes)
+        assert command == "rev-parse"
+        return results[args[0]]
+
+    tool.git = git
+    assert tool.release_target(tag, tagged=True) == (target, pin)
+    with pytest.raises(ValueError, match="Wrong release tag"):
+        tool.release_target("v1.2.4", tagged=True)
+    results["refs/tags/v1.2.3^{commit}"] = "c" * 40
+    with pytest.raises(ValueError, match="Tag moved"):
+        tool.release_target(tag, tagged=True)
+    results["refs/tags/v1.2.3^{commit}"] = target
+    changes.append("src/geosorter/desktop.py")
+    with pytest.raises(ValueError, match="Unreviewed"):
+        tool.release_target(tag, tagged=True)
+    changes.pop()
+    results[f"{target}:frontend/package-lock.json"] = "e" * 40
+    with pytest.raises(ValueError, match="Unreviewed"):
+        tool.release_target(tag, tagged=True)
+
+
+def test_only_the_verifier_runs_on_tags():
+    workflows = SCRIPT.parents[1] / ".github/workflows"
+    preview = (workflows / "windows-preview.yml").read_text()
+    tagged = (workflows / "windows-release.yml").read_text()
+    assert "  push:" not in preview and "gh release create" not in preview
+    assert preview.count("github.ref_type != 'tag'") == 2
+    assert "tags: ['v*']" in tagged and "promote_candidate.py verify-tag" in tagged
+    assert "promote_candidate.py download" in tagged
+    for forbidden in ("build_release.py", "sign_candidate.py", "gh release", "upload-artifact", "id-token:", " stage "):
+        assert forbidden not in tagged
+
+
 def test_draft_alone_never_passes_distribution(draft):
     root, pins = draft
     release.check_candidate(root, commit="a" * 40, pins=pins)
