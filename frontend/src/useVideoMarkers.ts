@@ -9,6 +9,7 @@ export function useVideoMarkers(fileId: number | null, libraryVersion: unknown, 
   const [error, setError] = useState<string | null>(null)
   const [currentError, setCurrentError] = useState<{ fileId: number; message: string } | null>(null)
   const [loading, setLoading] = useState(false)
+  const [deleteRevision, setDeleteRevision] = useState(0)
   const allSeq = useRef(0)
   const currentSeq = useRef(0)
 
@@ -45,7 +46,7 @@ export function useVideoMarkers(fileId: number | null, libraryVersion: unknown, 
   useEffect(() => {
     void loadCurrent()
     return invalidateCurrent
-  }, [loadCurrent, libraryVersion, invalidateCurrent])
+  }, [loadCurrent, libraryVersion, invalidateCurrent, deleteRevision])
 
   async function save(draft: MarkerDraft, id?: number) {
     if (fileId === null) throw new Error('This video is no longer available.')
@@ -62,13 +63,15 @@ export function useVideoMarkers(fileId: number | null, libraryVersion: unknown, 
     void loadAll()
   }
   async function remove(id: number) {
-    const seq = currentSeq.current
     await deleteVideoMarker(fetchFn, id)
     allSeq.current++
+    // A delete from the browser may finish after the viewer has switched
+    // to another identical copy. Invalidate even that in-flight list.
+    currentSeq.current++
     setCurrent((c) => ({ ...c, markers: c.markers.filter((m) => m.id !== id) }))
     setAll((items) => items.filter((m) => m.id !== id))
     void loadAll()
-    if (seq === currentSeq.current) void loadCurrent()
+    setDeleteRevision((revision) => revision + 1)
   }
   return { all, markers: current.fileId === fileId ? current.markers : [], error,
     currentError: currentError?.fileId === fileId ? currentError.message : null,

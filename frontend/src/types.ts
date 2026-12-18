@@ -46,7 +46,7 @@ export interface LibraryFC {
 
 // A lightbox opened from a flight subgroup is scoped to that inferred flight instead
 // of the panel's entire flattened list. The files on ViewerSelection are the flight's
-// full app-filtered membership (not merely the thumbnails currently inside map bounds).
+// full membership, including any clips hidden by the current filters.
 export interface ViewerFlightContext {
   key: string
   label: string

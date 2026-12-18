@@ -1,4 +1,5 @@
 import type { LibraryFeature } from './types'
+import type { FlightCatalog } from './flightGroups'
 
 export interface VideoMarker {
   id: number
@@ -32,14 +33,19 @@ export function formatMarkerTime(seconds: number): string {
 export const sortMarkers = (markers: VideoMarker[]) =>
   [...markers].sort((a, b) => a.time_s - b.time_s || a.id - b.id)
 
-export function groupMarkers(markers: VideoMarker[], features: LibraryFeature[], query: string) {
+export function groupMarkers(markers: VideoMarker[], features: LibraryFeature[], query: string,
+  flights?: FlightCatalog['assignments']) {
   const byId = new Map(features.map((f) => [f.properties.id, f]))
-  const groups = new Map<number, { file: LibraryFeature; markers: VideoMarker[] }>()
+  const groups = new Map<number, { file: LibraryFeature; title: string; markers: VideoMarker[] }>()
   const needle = query.trim().toLocaleLowerCase()
   for (const marker of markers) {
     const file = byId.get(marker.file_id)
-    if (!file || !(file.properties.filename + '\n' + marker.note).toLocaleLowerCase().includes(needle)) continue
-    const group = groups.get(marker.file_id) ?? { file, markers: [] }
+    if (!file) continue
+    const props = file.properties
+    const title = flights?.get(marker.file_id)?.label ?? props.local_date ?? ''
+    const haystack = [title, props.filename, props.place_string, props.local_date, marker.note]
+    if (needle && !haystack.join('\n').toLocaleLowerCase().includes(needle)) continue
+    const group = groups.get(marker.file_id) ?? { file, title, markers: [] }
     group.markers.push(marker)
     groups.set(marker.file_id, group)
   }
@@ -74,5 +80,8 @@ export async function saveVideoMarker(fetchFn: typeof fetch, fileId: number, dra
 }
 
 export async function deleteVideoMarker(fetchFn: typeof fetch, id: number) {
-  return markerResponse<void>(await fetchFn(`/api/video-markers/${id}`, { method: 'DELETE' }))
+  const response = await fetchFn(`/api/video-markers/${id}`, { method: 'DELETE' })
+  // A second client already removed it or the recording left the library.
+  // Let the hook remove the stale row and refresh both lists as on a 204.
+  if (response.status !== 404) await markerResponse<void>(response)
 }

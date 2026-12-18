@@ -13,6 +13,7 @@ import type { StitchState } from '../stitchJob'
 import type { LibraryFeature, ViewerFlightContext } from '../types'
 import { applyMarkerSeek, nextFlightAutoplayIndex, type PlaybackSeekRequest } from '../viewerPlayback'
 import type { MarkerDraft, VideoMarker } from '../videoMarkers'
+import type { ClipExport } from '../useClipExport'
 import VideoPlayer from './VideoPlayer'
 import FlatHero from './FlatHero'
 import LoadingImage from './LoadingImage'
@@ -22,6 +23,8 @@ import LoadingImage from './LoadingImage'
 const PanoSphere = lazy(() => import('./PanoSphere'))
 
 interface Props {
+  flightTitle?: string
+  clipExport?: ClipExport
   markers: VideoMarker[]
   markersAvailable: boolean
   canEditMarkers: boolean
@@ -61,6 +64,7 @@ interface Props {
 }
 
 export default function Lightbox({
+  flightTitle, clipExport,
   markers, markersAvailable, canEditMarkers, markerError, onRetryMarkers, onSaveMarker, onDeleteMarker,
   files,
   index,
@@ -456,6 +460,9 @@ export default function Lightbox({
   // form control has focus (the projection <select> uses the arrow keys itself).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Replacing a dialog's controls can briefly leave focus on <body>.
+      // A native dialog still owns Escape and navigation while it is open.
+      if (document.querySelector('dialog[open]')) return
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
       if (e.key === 'Escape') onClose()
@@ -510,7 +517,7 @@ export default function Lightbox({
             onPointerCancel={endPipDrag}
           >
             <span className="pip-title" title={f.properties.filename}>
-              {f.properties.filename}
+              {flightTitle ?? f.properties.filename}
             </span>
             <div className="pip-actions">
               <button
@@ -535,7 +542,12 @@ export default function Lightbox({
           </div>
         )}
         {!trackMode && (
-          <div className="lightbox-caption">{captionInfo(f.properties)}</div>
+          <div className="lightbox-caption" title={captionInfo(f.properties)}>
+            {flightTitle ? <>
+              <strong>{flightTitle}</strong>
+              <span>{flight ? `Clip ${index + 1} of ${files.length}` : 'Recording'} · {captionInfo(f.properties)}</span>
+            </> : captionInfo(f.properties)}
+          </div>
         )}
         <div className="lightbox-media">
           {frameZoom ? (
@@ -561,6 +573,10 @@ export default function Lightbox({
               key={f.properties.id}
               videoRef={videoRef}
               path={f.properties.path}
+              filename={f.properties.filename}
+              fileId={f.properties.id}
+              flightTitle={flightTitle}
+              clipExport={clipExport}
               initiallyPaused={playbackSeek?.kind === 'marker' && playbackSeek.paused}
               onEnded={advanceAfterPlayback}
               markers={markers}

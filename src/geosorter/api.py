@@ -40,6 +40,8 @@ Exposes the organized library over HTTP for the B7 frontend:
   features carry the resulting ``is_favorite`` flag.
 * ``GET/POST /api/video-markers`` and ``PATCH/DELETE /api/video-markers/{id}``
   — shared content-hash timestamp annotations; reads are public, writes admin-only.
+* ``/api/clip-export`` — inspect, render, cancel and download short MP4s.
+  All routes in this family require management access.
 * ``GET  /api/inbox/list`` — the inbox as a selectable capture-group tree.
 * ``GET  /api/place-search?q=`` — forward GeoNames search for assign-by-name.
 * ``POST /api/stitch/{id}`` / ``GET /api/stitch/status/{job}`` — panorama hero
@@ -64,19 +66,21 @@ Admin auth (m-implement-view-only-admin-auth) is OPTIONAL: when an
 ``admin_password_hash`` is set in config, the mutating routes (organize / undo /
 rescan / retag / assign-location / stitch) require a bearer token from
 ``POST /api/login`` via the ``require_admin`` dependency, and the map UI is
-view-only until login. All reads stay public. With no password configured the
+view-only until login. Library browsing stays public. With no password configured the
 guard is a no-op and the whole app is open, as before.
 """
 
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import logging
 import math
 import sqlite3
 import sys
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -84,13 +88,15 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 from . import (
-    __version__, auth, config, db, derived, duplicates, geocoder, inbox, pathing, repair,
+    __version__, auth, clip_export, config, db, derived, duplicates, geocoder, inbox, pathing, repair,
     srt_parser, video_markers,
 )
 from .jobs import JobManager, WorkerBusy
@@ -167,7 +173,7 @@ def _submit_or_409(submit) -> dict:
         raise HTTPException(
             status_code=409,
             detail={
-                "message": "a destructive job is already running",
+                "message": "A library operation or clip export is already running. Try again when it finishes.",
                 "blocking_job_id": busy.blocking_job_id,
             },
         )
@@ -305,6 +311,19 @@ def _bearer(authorization: str | None) -> str | None:
 _strip = pathing.strip_long_prefix
 
 
+class _FlightVersion:
+    """Fold video title and membership inputs into a constant-space ETag."""
+
+    def __init__(self):
+        self.digest = hashlib.blake2s(digest_size=12)
+
+    def step(self, *fields):
+        self.digest.update(repr(fields).encode())
+
+    def finalize(self):
+        return self.digest.hexdigest()
+
+
 def _etag_matches(if_none_match: str, etag: str) -> bool:
     """RFC 7232 ``If-None-Match`` membership test (handles a list and ``*``)."""
     candidates = [tok.strip() for tok in if_none_match.split(",")]
@@ -400,7 +419,7 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
         """FastAPI dependency: 401 unless a valid admin token is presented.
 
         A no-op when no admin password is configured, so an unguarded install behaves
-        exactly as before. Applied to the mutating routes only — all reads stay public.
+        exactly as before. Applies to mutations and private clip exports.
         """
         if not auth_configured:
             return
@@ -420,7 +439,27 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
     finally:
         _startup_conn.close()
 
-    app = FastAPI(title="geosorter", version=__version__)
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if job_manager is None:  # The desktop shell drains its own manager.
+                jobs.shutdown()
+
+    app = FastAPI(title="geosorter", version=__version__, lifespan=lifespan)
+
+    @app.exception_handler(clip_export.ClipError)
+    async def clip_error(_request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # Invalid ranges can contain NaN or infinity. Echoing these inputs in
+        # the default JSON validation response would turn a 422 into a 500.
+        if request.url.path == "/api/clip-export":
+            return JSONResponse({"detail": "Check the clip recordings and cut points."}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
 
     def _safe_path(relpath: str) -> Path:
         """Resolve a request path under the library or raise (traversal guard)."""
@@ -471,6 +510,9 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
         # from payload file A to payload file B (count alone misses that).
         conn = _index()
         try:
+            # Re-tagging at the same point can change a place name or local
+            # clock. Avoid building the whole collection for a conditional GET.
+            conn.create_aggregate("flight_version", -1, _FlightVersion)
             ver = conn.execute(
                 "SELECT MAX(id), COUNT(*), MAX(created_at), "
                 "CAST(total(lat) * 1000000 AS INTEGER), "
@@ -487,7 +529,9 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
                 "(SELECT CAST(total(f.id) AS INTEGER) FROM files f "
                 "JOIN favorites fv ON fv.sha256 = f.sha256 "
                 "WHERE f.status='organized' "
-                "AND f.lat IS NOT NULL AND f.lon IS NOT NULL) "
+                "AND f.lat IS NOT NULL AND f.lon IS NOT NULL), "
+                "flight_version(id, place_string, capture_ts_local, local_date, filename, "
+                "capture_kind, duration_s, dest_path) FILTER (WHERE media_type='video') "
                 "FROM files "
                 "WHERE status='organized' AND lat IS NOT NULL AND lon IS NOT NULL"
             ).fetchone()
@@ -496,8 +540,9 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
             # `properties` shape changes (v5: `duration_s` was added) so a client
             # holding a `no-cache`-revalidated response from the previous build gets a
             # one-time 200 with the new field instead of a 304 serving the old body.
+            titles = ver[10] or "0"
             etag = (f'W/"lib5-{max_id}-{count}-{ver[3]}-{ver[4]}-{ver[5]}-{ver[6]}'
-                    f'-{ver[7]}-{ver[8]}-{ver[9]}"')
+                    f'-{ver[7]}-{ver[8]}-{ver[9]}-{titles}"')
             inm = request.headers.get("if-none-match")
             if inm is not None and _etag_matches(inm, etag):
                 return Response(
@@ -837,6 +882,39 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
             return Response(status_code=204)
         finally:
             conn.close()
+
+    @app.get("/api/clip-export/sources/{file_id}", dependencies=[Depends(require_admin)])
+    def clip_sources(file_id: int, response: Response, companion_id: int | None = None) -> dict:
+        response.headers["Cache-Control"] = "private, no-store"
+        return clip_export.sources(cfg, file_id, companion_id)
+
+    @app.post("/api/clip-export", dependencies=[Depends(require_admin)], status_code=202)
+    def clip_start(req: clip_export.ClipRequest) -> dict:
+        plan = clip_export.build_plan(cfg, req)
+        return _submit_or_409(lambda: jobs.submit_clip(plan))
+
+    @app.get("/api/clip-export/status/{job_id}", dependencies=[Depends(require_admin)])
+    def clip_status(job_id: str, response: Response) -> dict:
+        response.headers["Cache-Control"] = "private, no-store"
+        state = jobs.clip_status(job_id)
+        if state is None:
+            raise HTTPException(404, "Clip unavailable. The server may have restarted.")
+        return asdict(state)
+
+    @app.post("/api/clip-export/cancel/{job_id}", dependencies=[Depends(require_admin)])
+    def clip_cancel(job_id: str) -> dict:
+        if not jobs.cancel_clip(job_id):
+            raise HTTPException(409, "This export is no longer running.")
+        return {"cancel_requested": True}
+
+    def finished_clip(job_id: str):
+        with jobs.download_clip(job_id) as path:
+            yield path
+
+    @app.get("/api/clip-export/download/{job_id}", dependencies=[Depends(require_admin)])
+    def clip_download(path: Path = Depends(finished_clip)) -> FileResponse:
+        return FileResponse(path, media_type="video/mp4", filename="clip.mp4",
+                            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/api/place-search")
     def place_search(q: str = "") -> dict:
@@ -1229,14 +1307,17 @@ def create_app(cfg, *, spa_dir: Path | str | None = None, job_manager=None, toke
                 "AND dest_path IN (?, ?)",
                 (candidate, pathing.add_long_prefix(candidate)),
             ).fetchone()
+            continuation = not row and Path(candidate).suffix.lower() in (".mp4", ".mov") and conn.execute(
+                "SELECT 1 FROM file_companions WHERE companion_type='other' AND dest_path IN (?, ?)",
+                (candidate, pathing.add_long_prefix(candidate)),
+            ).fetchone()
         finally:
             conn.close()
         if row:
             return row["codec"]
-        # A repaired-output preview (`_repair/fixed/...`) has no index row yet —
-        # probe the file directly so an HEVC rebuild still gets its playable
-        # proxy for the pre-accept verification player.
-        if relpath.replace("\\", "/").startswith(repair.REPAIR_DIRNAME + "/"):
+        # Numbered continuations and repair previews have no codec on a files
+        # row. Probe them directly so HEVC still gets a playable preview.
+        if continuation or relpath.replace("\\", "/").startswith(repair.REPAIR_DIRNAME + "/"):
             return repair.probe_file(candidate).codec
         return None
 
