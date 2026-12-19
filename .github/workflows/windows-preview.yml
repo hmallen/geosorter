@@ -78,7 +78,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: uv sync --frozen --group release
       - run: npm --prefix frontend ci --ignore-scripts
-      - name: Stage the pinned ExifTool ZIP for Windows CI
+      - name: Stage the pinned ExifTool archives for Windows CI
         shell: pwsh
         run: |
           @'
@@ -89,28 +89,38 @@ jobs:
           from urllib.request import Request, urlopen
           from zipfile import ZipFile
 
-          pin = next(item for item in json.loads(
-              Path("packaging/dependencies.json").read_text(encoding="utf-8")
-          )["artifacts"] if item["name"] == "exiftool")
-          if pin["version"] != "13.59" or pin["file"] != "exiftool-13.59_64.zip":
-              raise SystemExit(0)  # Let the existing downloader handle future pins.
-
-          target = Path("output/release-build/downloads") / pin["file"]
-          if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == pin["sha256"]:
-              raise SystemExit(0)
-
-          # Chocolatey embeds the upstream ZIP. Do not install or run the package.
-          request = Request("https://community.chocolatey.org/api/v2/package/exiftool/13.59.0",
-                            headers={"User-Agent": "GeoSorter-CI"})
-          with urlopen(request, timeout=60) as response, ZipFile(io.BytesIO(response.read())) as package:
-              archive = package.read("tools/exiftool-13.59_64.zip")
-          if hashlib.sha256(archive).hexdigest() != pin["sha256"]:
-              raise SystemExit("Pinned ExifTool SHA-256 mismatch; refusing to build.")
-          target.parent.mkdir(parents=True, exist_ok=True)
-          staged = target.with_suffix(".zip.partial")
-          staged.write_bytes(archive)
-          staged.replace(target)
-          print(f"Verified and staged {target.name}")
+          # Keep the release manifest untouched; seed only these exact historical pins.
+          sources = {
+              "exiftool-13.59_64.zip": (
+                  "https://community.chocolatey.org/api/v2/package/exiftool/13.59.0",
+                  "tools/exiftool-13.59_64.zip",
+              ),
+              "Image-ExifTool-13.59.tar.gz": (
+                  "https://distfiles.macports.org/perl5/Image-ExifTool-13.59.tar.gz", None,
+              ),
+          }
+          pins = json.loads(Path("packaging/dependencies.json").read_text(encoding="utf-8"))["artifacts"]
+          for pin in pins:
+              if pin["name"] not in {"exiftool", "exiftool-source"} or pin["file"] not in sources:
+                  continue
+              target = Path("output/release-build/downloads") / pin["file"]
+              if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == pin["sha256"]:
+                  continue
+              url, member = sources[pin["file"]]
+              request = Request(url, headers={"User-Agent": "GeoSorter-CI"})
+              with urlopen(request, timeout=60) as response:
+                  archive = response.read()
+              if member:
+                  # Read the upstream ZIP without installing or running the package.
+                  with ZipFile(io.BytesIO(archive)) as package:
+                      archive = package.read(member)
+              if hashlib.sha256(archive).hexdigest() != pin["sha256"]:
+                  raise SystemExit(f"Pinned SHA-256 mismatch: {pin['file']}; refusing to build.")
+              target.parent.mkdir(parents=True, exist_ok=True)
+              staged = target.with_suffix(target.suffix + ".partial")
+              staged.write_bytes(archive)
+              staged.replace(target)
+              print(f"Verified and staged {target.name}")
           '@ | uv run --frozen python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare pinned media tools for tests
