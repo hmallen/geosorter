@@ -17,9 +17,10 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 
-from . import config, db, pathing
+from . import clip_export, config, db, pathing
 from .derived import (
     HuginNotFound,
     StitchFailed,
@@ -66,8 +67,20 @@ class WorkerBusy(Exception):
     """
 
     def __init__(self, blocking_job_id: str):
-        super().__init__(f"a destructive job ({blocking_job_id}) is already running")
+        super().__init__(f"a library job ({blocking_job_id}) is already running")
         self.blocking_job_id = blocking_job_id
+
+
+@dataclass
+class ClipJobState:
+    job_id: str
+    duration_s: float
+    state: str = "pending"
+    phase: str = "Waiting"
+    progress: float = 0.0
+    size: int = 0
+    expires_at: float | None = None
+    error: str | None = None
 
 
 @dataclass
@@ -300,11 +313,17 @@ class JobManager:
         self._warm_jobs: dict[str, WarmJobState] = {}
         self._repair_scan_jobs: dict[str, RepairScanJobState] = {}
         self._repair_jobs: dict[str, RepairJobState] = {}
+        self._clip_jobs: dict[str, ClipJobState] = {}
+        self._clip_cancels: dict[str, threading.Event] = {}
+        self._clips: dict[str, clip_export.ClipFile] = {}
+        self._clip_timers: dict[str, threading.Timer] = {}
+        self._downloads: dict[str, int] = {}
         self._cancels: dict[str, threading.Event] = {}
         # Monotonic start time per organize job, for the bytes-based ETA. Kept off
         # JobState so it never leaks into the serialized status response.
         self._job_started: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._downloads_finished = threading.Condition(self._lock)
         self._task_lock = threading.RLock()
         self._futures = set()
 
@@ -314,8 +333,11 @@ class JobManager:
             active = [{"job_id": job.job_id, "kind": name.removeprefix("_").removesuffix("_jobs"),
                      "state": job.state}
                     for name in ("_jobs", "_undo_jobs", "_retag_jobs", "_assign_jobs", "_rescan_jobs",
-                                 "_stitch_jobs", "_warm_jobs", "_repair_scan_jobs", "_repair_jobs")
+                                 "_stitch_jobs", "_warm_jobs", "_repair_scan_jobs", "_repair_jobs",
+                                 "_clip_jobs")
                     for job in getattr(self, name).values() if job.state in ("pending", "running")]
+            active.extend({"job_id": jid, "kind": "download", "state": "running"}
+                          for jid in self._downloads)
 
             with self._task_lock:
                 if not active and any(not future.done() for future in self._futures):
@@ -338,6 +360,12 @@ class JobManager:
         self._stitch_pool.shutdown(wait=True)
         self._repair_pool.shutdown(wait=True)
         self._warm_pool.shutdown(wait=True)
+        with self._downloads_finished:
+            for jid in list(self._clips):
+                self._expire_clip(jid)
+            # Desktop "finish and quit" must not truncate a response that is
+            # still streaming to the browser. No new downloads can start now.
+            self._downloads_finished.wait_for(lambda: not self._downloads)
 
     def submit(self, selected_primaries: set[str] | None = None) -> str:
         """Queue a new organize job and return its UUID job id.
@@ -410,9 +438,9 @@ class JobManager:
             return self._active_destructive_job()
 
     def _active_destructive_job(self, *, include_organize: bool = True) -> str | None:
-        """Id of an in-flight (pending/running) organize/undo/retag/rescan job, else None.
+        """Id of an in-flight library mutation or clip export, else None.
 
-        The four kinds share the single destructive worker, so at most one runs at a
+        These jobs share the single library worker, so at most one runs at a
         time and the rest would queue. Caller must hold ``self._lock``. The stitch pool
         is independent and deliberately excluded. ``_jobs`` (organize) is scanned first
         so a long bulk import is reported as the blocker. ``include_organize=False``
@@ -421,7 +449,7 @@ class JobManager:
         behind a different destructive kind is not.
         """
         tables = (self._undo_jobs, self._retag_jobs, self._assign_jobs,
-                  self._rescan_jobs)
+                  self._rescan_jobs, self._clip_jobs)
         if include_organize:
             tables = (self._jobs, *tables)
         for table in tables:
@@ -429,6 +457,125 @@ class JobManager:
                 if st.state in ("pending", "running"):
                     return jid
         return None
+
+    # An export holds originals open. Reuse the single worker so a move never
+    # races those handles on Windows, and never queue unbounded FFmpeg runs.
+    def submit_clip(self, plan: clip_export.Plan) -> str:
+        job_id = uuid.uuid4().hex
+        with self._lock:
+            busy = self._active_destructive_job()
+            if busy:
+                raise WorkerBusy(busy)
+            for old in list(self._clip_jobs):
+                if len(self._clip_jobs) < 32:
+                    break
+                if old not in self._clips:
+                    del self._clip_jobs[old]
+            self._clip_jobs[job_id] = ClipJobState(job_id, plan.duration_s)
+            self._clip_cancels[job_id] = threading.Event()
+            self._submit_task(self._executor, self._run_clip, job_id, plan)
+        return job_id
+
+    def _run_clip(self, job_id: str, plan: clip_export.Plan) -> None:
+        with self._lock:
+            state = self._clip_jobs[job_id]
+            event = self._clip_cancels[job_id]
+            state.state = "running"
+
+        def progress(phase: str, fraction: float):
+            with self._lock:
+                state.phase = phase
+                state.progress = fraction
+
+        result = None
+        error = None
+        try:
+            result = clip_export.render(self._cfg, job_id, plan, event, progress)
+        except clip_export.Cancelled:
+            event.set()
+        except clip_export.ClipError as exc:
+            error = str(exc)
+        except Exception:
+            logger.exception("Clip render failed")
+            error = "Could not create the clip. Check the originals and temporary disk space."
+        with self._lock:
+            del self._clip_cancels[job_id]
+            if event.is_set():
+                if result:
+                    result.discard()
+                state.state = "cancelled"
+            elif result is None:
+                state.state = "error"
+                state.error = error
+            else:
+                # Keep at most three recent results and pin any ongoing downloads.
+                available = [jid for jid in self._clips if self._clip_jobs[jid].state == "done"]
+                for jid in available[:-2]:
+                    self._expire_clip(jid)
+                self._clips[job_id] = result
+                state.state = "done"
+                state.phase = "Ready"
+                state.size = result.signature[2]
+                state.progress = 1
+                state.expires_at = time.time() + clip_export.DOWNLOAD_TTL
+                timer = threading.Timer(clip_export.DOWNLOAD_TTL, self._expire, (job_id,))
+                timer.daemon = True
+                self._clip_timers[job_id] = timer
+                timer.start()
+
+    def cancel_clip(self, job_id: str) -> bool:
+        with self._lock:
+            event = self._clip_cancels.get(job_id)
+            if event:
+                event.set()
+            return event is not None
+
+    def _expire(self, job_id: str) -> None:
+        with self._lock:
+            self._expire_clip(job_id)
+
+    def _expire_clip(self, job_id: str) -> None:
+        """Called under the job lock. An active response owns its file until close."""
+        timer = self._clip_timers.pop(job_id, None)
+        if timer:
+            timer.cancel()
+        if job_id in self._clips:
+            self._clip_jobs[job_id].state = "expired"
+            if job_id not in self._downloads:
+                self._clips.pop(job_id).discard()
+
+    def _clip_status(self, job_id: str) -> ClipJobState | None:
+        state = self._clip_jobs.get(job_id)
+        if state and state.state == "done" and (
+            time.time() >= state.expires_at or not self._clips[job_id].available()
+        ):
+            self._expire_clip(job_id)
+        return replace(state) if state else None
+
+    def clip_status(self, job_id: str) -> ClipJobState | None:
+        with self._lock:
+            return self._clip_status(job_id)
+
+    @contextmanager
+    def download_clip(self, job_id: str):
+        with self._lock:
+            state = self._clip_status(job_id)
+            if state is None or state.state == "expired":
+                raise clip_export.ClipError("Clip expired or unavailable. Export it again.", 410)
+            if state.state != "done":
+                raise clip_export.ClipError("No finished clip is available.", 409)
+            self._downloads[job_id] = self._downloads.get(job_id, 0) + 1
+            path = self._clips[job_id].path
+        try:
+            yield path
+        finally:
+            with self._lock:
+                self._downloads[job_id] -= 1
+                if not self._downloads[job_id]:
+                    del self._downloads[job_id]
+                    if self._clip_jobs[job_id].state == "expired":
+                        self._expire_clip(job_id)
+                    self._downloads_finished.notify_all()
 
     def _run(self, job_id: str, selected_primaries: set[str] | None = None) -> None:
         state = self._jobs[job_id]

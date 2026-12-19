@@ -112,27 +112,75 @@ describe('buildFlightCatalog', () => {
     ]
     const catalog = buildFlightCatalog(files)
     expect(new Set(keys(catalog.assignments, [1, 2, 3, 4, 5])).size).toBe(5)
-    expect(catalog.assignments.get(1)?.label).toContain('Flight time unavailable')
-    expect(catalog.assignments.get(3)?.label).toContain('duration unavailable')
+    expect(catalog.assignments.get(1)?.label).toBe('DJI_0001.MP4')
+    expect(catalog.assignments.get(3)?.summary).toBe('1 clip · duration unavailable')
   })
 
   it('accepts microsecond timestamps without shifting their local labels', () => {
     const file = feat(1, '2026-08-28T14:10:00.123456+09:00', 60)
     expect(buildFlightCatalog([file]).groups.get('flight:1')?.label)
-      .toBe('Flight · August 28, 2026 · 2:10–2:11 PM')
+      .toBe('Aug 28, 2026, 2:10 PM')
   })
 
-  it('formats same-day and cross-midnight ranges in capture-local wall time', () => {
+  it('uses the local start across midnight and sums recorded time without gaps', () => {
     const same = [
       feat(1, '2026-08-28T14:10:00-06:00', 60),
       feat(2, '2026-08-28T14:11:01-06:00', 959),
     ]
-    expect(buildFlightCatalog(same).groups.get('flight:1')?.label)
-      .toBe('Flight · August 28, 2026 · 2:10–2:27 PM')
+    expect(buildFlightCatalog(same).groups.get('flight:1'))
+      .toMatchObject({ label: 'Aug 28, 2026, 2:10 PM', summary: '2 clips · 16 min 59 s' })
 
     const overnight = [feat(3, '2026-08-28T23:59:00-06:00', 660)]
     expect(buildFlightCatalog(overnight).groups.get('flight:3')?.label)
-      .toBe('Flight · August 28, 2026, 11:59 PM – August 29, 2026, 12:10 AM')
+      .toBe('Aug 28, 2026, 11:59 PM')
+  })
+
+  it('uses the most frequent named place, resolving ties by earliest member across offsets', () => {
+    const start = feat(1, '2024-07-04T09:15:00-06:00', 6, { place_string: 'Boulder, Colorado, United States' })
+    const next = feat(2, '2024-07-04T08:15:06-07:00', 6, { place_string: 'Denver' })
+    const catalog = buildFlightCatalog([next, start])
+    const title = 'Boulder · Jul 4, 9:15 AM'
+    expect(catalog.assignments.get(2)).toMatchObject({ label: title, summary: '2 clips · 12 s' })
+    expect(selectionForCatalogFlight(catalog, 2)?.flight?.label).toBe(title)
+    const panel = groupFlightsByDate([next], catalog, 'day', 'asc')
+    expect(buildFlightRowModel(panel, 3)[1]).toMatchObject({
+      label: title, summary: '2 clips · 12 s', visibleCount: 1, totalCount: 2,
+    })
+    const last = feat(3, '2024-07-04T09:15:10-06:00', 8, { place_string: 'Denver' })
+    expect(buildFlightIndex([last, next, start]).get(1))
+      .toMatchObject({ label: 'Denver · Jul 4, 9:15 AM', summary: '3 clips · 20 s' })
+    start.properties.place_string = '  '
+    expect(buildFlightIndex([start, next]).get(1)?.label).toBe('Denver · Jul 4, 9:15 AM')
+  })
+
+  it('disambiguates by seconds, year and stable ordinal for coincident singletons', () => {
+    const over = { place_string: 'Bay' }
+    const files = [
+      feat(4, '2026-08-28T00:01:19Z', null, over),
+      feat(3, '2026-08-28T00:01:19Z', null, over),
+      feat(2, '2026-08-28T00:01:06Z', 4, over),
+      feat(1, '2025-08-28T00:01:06Z', 4, over),
+    ]
+    const index = buildFlightIndex(files)
+    expect(index.get(1)?.label).toBe('Bay · Aug 28, 2025, 12:01:06 AM')
+    expect(index.get(2)?.label).toBe('Bay · Aug 28, 2026, 12:01:06 AM')
+    expect(index.get(3)?.label).toBe('Bay · Aug 28, 2026, 12:01:19 AM · #1')
+    expect(index.get(4)?.label).toBe('Bay · Aug 28, 2026, 12:01:19 AM · #2')
+  })
+
+  it('uses a date-only fallback, then a filename, with or without a place', () => {
+    const index = buildFlightIndex([
+      feat(1, null, 60, { local_date: '2025-12-25', place_string: 'Paris' }),
+      feat(2, null, 3, { place_string: 'Paris' }),
+      feat(3, null, 3600, { local_date: '2025-12-25' }),
+      feat(4, '2025-02-29T10:20:30Z', 3),
+      feat(5, '2024-02-29T10:20:30Z', 3),
+    ])
+    expect(index.get(1)?.label).toBe('Paris · Dec 25, 2025')
+    expect(index.get(2)?.label).toBe('Paris · DJI_0002.MP4')
+    expect(index.get(3)).toMatchObject({ label: 'Dec 25, 2025', summary: '1 clip · 1 h' })
+    expect(index.get(4)?.label).toBe('DJI_0004.MP4')
+    expect(index.get(5)?.label).toBe('Feb 29, 2024, 10:20 AM')
   })
 })
 

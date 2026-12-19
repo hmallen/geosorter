@@ -1,9 +1,10 @@
 // Pure flight inference and nested panel grouping. Flight identity is computed from
-// the whole app-filtered library and then reused while the map viewport changes.
+// the entire library and then reused while filters and the map viewport change.
 
 import {
   bucketKey,
   bucketLabel,
+  MONTHS,
   parseParts,
   type DateParts,
   type Granularity,
@@ -25,6 +26,7 @@ export interface GroupingFilterState {
 export interface FlightAssignment {
   key: string
   label: string
+  summary: string
   startMs: number | null
   anchorDate: DateParts | null
   totalCount: number
@@ -42,6 +44,7 @@ export interface FlightCatalog {
 export interface PanelFlightGroup {
   key: string
   label: string
+  summary: string
   startMs: number | null
   visibleFiles: LibraryFeature[]
   members: LibraryFeature[]
@@ -58,14 +61,6 @@ interface LocalStamp {
   offsetMinutes: number
 }
 
-interface WallFields {
-  year: number
-  month: number
-  day: number
-  hour: number
-  minute: number
-}
-
 interface TimedVideo {
   feature: LibraryFeature
   stamp: LocalStamp
@@ -74,15 +69,8 @@ interface TimedVideo {
 
 interface FlightAccum {
   members: TimedVideo[]
-  start: TimedVideo
-  end: TimedVideo
   endMs: number
 }
-
-const MONTHS = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-]
 
 const LOCAL_ISO =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})$/
@@ -93,7 +81,7 @@ function ordinaryVideo(f: LibraryFeature): boolean {
 
 // Parse the capture-site offset explicitly instead of relying on browser Date parsing.
 // This accepts ExifTool's microseconds and rejects normalized invalid civil dates.
-function parseLocalStamp(value: string | null): LocalStamp | null {
+export function parseLocalStamp(value: string | null): LocalStamp | null {
   if (!value) return null
   const match = LOCAL_ISO.exec(value)
   if (!match) return null
@@ -127,102 +115,100 @@ function parseLocalStamp(value: string | null): LocalStamp | null {
   return { epochMs: wallMs - offsetMinutes * 60_000, offsetMinutes }
 }
 
-function wallFields(epochMs: number, offsetMinutes: number): WallFields {
-  const date = new Date(epochMs + offsetMinutes * 60_000)
+function flightSummary(members: LibraryFeature[]): string {
+  const count = `${members.length} clip${members.length === 1 ? '' : 's'}`
+  let total = 0
+  for (const { properties } of members) {
+    const seconds = properties.duration_s
+    if (!seconds || !Number.isFinite(seconds) || seconds < 0) return `${count} · duration unavailable`
+    total += seconds
+  }
+  // Recorded time excludes gaps and includes both recordings of an overlap.
+  const seconds = Math.round(total)
+  const duration = [
+    seconds >= 3600 && `${Math.floor(seconds / 3600)} h`,
+    Math.floor(seconds / 60) % 60 > 0 && `${Math.floor(seconds / 60) % 60} min`,
+    seconds % 60 > 0 && `${seconds % 60} s`,
+  ].filter(Boolean).join(' ')
+  return `${count} · ${duration || '<1 s'}`
+}
+
+function flightLabel(members: LibraryFeature[], precise = false): string {
+  const first = members[0].properties
+  const stamp = parseLocalStamp(first.capture_ts_local)
+  const anchorDate = parseParts(first)
+  // Map insertion order follows the flight. Pick the earliest of tied winners,
+  // counting full place names before shortening them for the rail.
+  const counts = new Map<string, number>()
+  for (const { properties } of members) {
+    const place = properties.place_string?.trim()
+    if (place) counts.set(place, (counts.get(place) ?? 0) + 1)
+  }
+  let winner = ''
+  for (const [place, count] of counts) {
+    if (count > (counts.get(winner) ?? 0)) winner = place
+  }
+  const name = winner.split(',')[0].trim()
+  let when = first.filename
+  if (anchorDate) {
+    const { year, month, day } = anchorDate
+    when = `${MONTHS[month - 1].slice(0, 3)} ${day}`
+    if (!name || !stamp || precise) when += `, ${year}`
+    if (stamp) {
+      const wall = new Date(stamp.epochMs + stamp.offsetMinutes * 60_000)
+      const hour = wall.getUTCHours()
+      const min = String(wall.getUTCMinutes()).padStart(2, '0')
+      const sec = precise ? `:${String(wall.getUTCSeconds()).padStart(2, '0')}` : ''
+      when += `, ${hour % 12 || 12}:${min}${sec} ${hour < 12 ? 'AM' : 'PM'}`
+    }
+  }
+  return name ? `${name} · ${when}` : when
+}
+
+function flightGroup(members: LibraryFeature[]): FlightGroup {
+  const first = members[0].properties
   return {
-    year: date.getUTCFullYear(),
-    month: date.getUTCMonth() + 1,
-    day: date.getUTCDate(),
-    hour: date.getUTCHours(),
-    minute: date.getUTCMinutes(),
-  }
-}
-
-function formatDate(fields: WallFields): string {
-  return `${MONTHS[fields.month - 1]} ${fields.day}, ${fields.year}`
-}
-
-function period(fields: WallFields): 'AM' | 'PM' {
-  return fields.hour < 12 ? 'AM' : 'PM'
-}
-
-function formatTime(fields: WallFields, withPeriod = true): string {
-  const hour = fields.hour % 12 === 0 ? 12 : fields.hour % 12
-  const base = `${hour}:${String(fields.minute).padStart(2, '0')}`
-  return withPeriod ? `${base} ${period(fields)}` : base
-}
-
-function sameDate(a: WallFields, b: WallFields): boolean {
-  return a.year === b.year && a.month === b.month && a.day === b.day
-}
-
-function timedFlightLabel(start: TimedVideo, end: TimedVideo): string {
-  const from = wallFields(start.stamp.epochMs, start.stamp.offsetMinutes)
-  const to = wallFields(end.endMs, end.stamp.offsetMinutes)
-  if (sameDate(from, to)) {
-    const range = period(from) === period(to)
-      ? `${formatTime(from, false)}–${formatTime(to)}`
-      : `${formatTime(from)}–${formatTime(to)}`
-    return `Flight · ${formatDate(from)} · ${range}`
-  }
-  return `Flight · ${formatDate(from)}, ${formatTime(from)} – ${formatDate(to)}, ${formatTime(to)}`
-}
-
-function singletonGroup(f: LibraryFeature): FlightGroup {
-  const stamp = parseLocalStamp(f.properties.capture_ts_local)
-  const anchorDate = parseParts(f.properties)
-  const base = {
-    key: `flight:${f.properties.id}`,
-    startMs: stamp?.epochMs ?? null,
-    anchorDate,
-    totalCount: 1,
-    members: [f],
-  }
-  if (!stamp) {
-    return { ...base, label: `Flight time unavailable · ${f.properties.filename}` }
-  }
-  const at = wallFields(stamp.epochMs, stamp.offsetMinutes)
-  return {
-    ...base,
-    label: `Flight · ${formatDate(at)} · ${formatTime(at)} · duration unavailable`,
-  }
-}
-
-function addGroup(
-  assignments: Map<number, FlightAssignment>,
-  groups: Map<string, FlightGroup>,
-  group: FlightGroup,
-): void {
-  groups.set(group.key, group)
-  const assignment: FlightAssignment = {
-    key: group.key,
-    label: group.label,
-    startMs: group.startMs,
-    anchorDate: group.anchorDate,
-    totalCount: group.totalCount,
-  }
-  for (const member of group.members) assignments.set(member.properties.id, assignment)
-}
-
-function finalizeFlight(
-  assignments: Map<number, FlightAssignment>,
-  groups: Map<string, FlightGroup>,
-  flight: FlightAccum,
-): void {
-  const members = flight.members.map((member) => member.feature)
-  addGroup(assignments, groups, {
-    key: `flight:${flight.start.feature.properties.id}`,
-    label: timedFlightLabel(flight.start, flight.end),
-    startMs: flight.start.stamp.epochMs,
-    anchorDate: parseParts(flight.start.feature.properties),
+    key: `flight:${first.id}`,
+    label: flightLabel(members),
+    summary: flightSummary(members),
+    startMs: parseLocalStamp(first.capture_ts_local)?.epochMs ?? null,
+    anchorDate: parseParts(first),
     totalCount: members.length,
     members,
-  })
+  }
+}
+
+function collisions(flights: FlightGroup[]) {
+  const buckets = new Map<string, FlightGroup[]>()
+  for (const flight of flights) {
+    const bucket = buckets.get(flight.label)
+    if (bucket) bucket.push(flight)
+    else buckets.set(flight.label, [flight])
+  }
+  return [...buckets.values()].filter((bucket) => bucket.length > 1)
+}
+
+// Disambiguate across the library, even when a filter hides one of the namesakes.
+function nameFlights(flights: FlightGroup[]): FlightCatalog {
+  const assignments = new Map<number, FlightAssignment>()
+  const groups = new Map<string, FlightGroup>()
+  for (const bucket of collisions(flights)) {
+    for (const group of bucket) group.label = flightLabel(group.members, true)
+    for (const tied of collisions(bucket)) {
+      tied.sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0) ||
+        a.members[0].properties.id - b.members[0].properties.id)
+      tied.forEach((flight, i) => { flight.label += ` · #${i + 1}` })
+    }
+  }
+  for (const group of flights) {
+    groups.set(group.key, group)
+    for (const file of group.members) assignments.set(file.properties.id, group)
+  }
+  return { assignments, groups }
 }
 
 export function buildFlightCatalog(features: LibraryFeature[]): FlightCatalog {
-  const assignments = new Map<number, FlightAssignment>()
-  const groups = new Map<string, FlightGroup>()
+  const flights: FlightGroup[] = []
   const timed: TimedVideo[] = []
 
   for (const feature of features) {
@@ -230,7 +216,7 @@ export function buildFlightCatalog(features: LibraryFeature[]): FlightCatalog {
     const stamp = parseLocalStamp(feature.properties.capture_ts_local)
     const duration = feature.properties.duration_s
     if (!stamp || duration === null || !Number.isFinite(duration) || duration <= 0) {
-      addGroup(assignments, groups, singletonGroup(feature))
+      flights.push(flightGroup([feature]))
       continue
     }
     timed.push({ feature, stamp, endMs: stamp.epochMs + duration * 1_000 })
@@ -244,17 +230,14 @@ export function buildFlightCatalog(features: LibraryFeature[]): FlightCatalog {
   for (const video of timed) {
     if (current && video.stamp.epochMs <= current.endMs + FLIGHT_CONTINUITY_MS) {
       current.members.push(video)
-      if (video.endMs > current.endMs) {
-        current.end = video
-        current.endMs = video.endMs
-      }
+      current.endMs = Math.max(current.endMs, video.endMs)
       continue
     }
-    if (current) finalizeFlight(assignments, groups, current)
-    current = { members: [video], start: video, end: video, endMs: video.endMs }
+    if (current) flights.push(flightGroup(current.members.map((v) => v.feature)))
+    current = { members: [video], endMs: video.endMs }
   }
-  if (current) finalizeFlight(assignments, groups, current)
-  return { assignments, groups }
+  if (current) flights.push(flightGroup(current.members.map((v) => v.feature)))
+  return nameFlights(flights)
 }
 
 // Compatibility view for callers/tests that need only per-file identity.
@@ -263,10 +246,11 @@ export function buildFlightIndex(features: LibraryFeature[]): FlightCatalog['ass
 }
 
 function fallbackPanelFlight(file: LibraryFeature): PanelFlightGroup {
-  const group = singletonGroup(file)
+  const group = flightGroup([file])
   return {
     key: group.key,
     label: group.label,
+    summary: group.summary,
     startMs: group.startMs,
     visibleFiles: [file],
     members: group.members,
@@ -274,7 +258,7 @@ function fallbackPanelFlight(file: LibraryFeature): PanelFlightGroup {
 }
 
 // Nest the viewport subset beneath Day/Month/Year while retaining every flight's full
-// app-filtered member list. A cross-date flight is anchored to its first clip's date.
+// member list. A cross-date flight is anchored to its first clip's date.
 export function groupFlightsByDate(
   files: LibraryFeature[],
   catalog: FlightCatalog,
@@ -292,6 +276,7 @@ export function groupFlightsByDate(
       panels.set(full.key, {
         key: full.key,
         label: full.label,
+        summary: full.summary,
         startMs: full.startMs,
         visibleFiles: [file],
         members: full.members,
@@ -356,6 +341,7 @@ export function buildFlightRowModel(groups: FlightDateGroup[], columns: number):
         key: `fh:${flight.key}`,
         flightKey: flight.key,
         label: flight.label,
+        summary: flight.summary,
         visibleCount: flight.visibleFiles.length,
         totalCount: flight.members.length,
       })
@@ -401,7 +387,7 @@ export function selectionForFlight(
   }
 }
 
-// Resolve a map-marker video through the full app-filtered catalog. Unlike the
+// Resolve a map-marker video through the full catalog. Unlike the
 // viewport panel, the catalog retains members outside the settled map bounds, so
 // opening any member can preserve the complete inferred-flight context.
 export function selectionForCatalogFlight(

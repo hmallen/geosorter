@@ -5,12 +5,14 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from geosorter import auth, bootstrap, config, db, geonames_loader
+from geosorter import auth, bootstrap, clip_export, config, db, file_ops, geonames_loader
 from geosorter.desktop import DesktopController, create_desktop_app
 from geosorter.desktop_config import (index_version, prepare_upgrade, save_config,
                                      selected_config, validate_folders)
@@ -278,6 +280,58 @@ def client(c):
 
 def login_desktop(client, c):
     assert client.post("/api/desktop/session", json={"token": c.secret}).status_code == 200
+
+
+def test_quit_tracks_clip_worker_and_drains_a_download(paths, monkeypatch):
+    started, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    c = controller(paths, on_quit=stopped.set)
+    configure(c, paths)
+    bootstrap.run(c.cfg, source=FIXTURES)
+    c.recheck()
+    path = paths / "library" / "flight.mp4"
+    path.write_bytes(b"input")
+    output = paths / "result" / "clip.mp4"
+    output.parent.mkdir()
+
+    def render(*args):
+        started.set()
+        assert release.wait(5)
+        output.write_bytes(b"exported bytes")
+        return clip_export.ClipFile(output, file_ops.stamp(output))
+
+    monkeypatch.setattr(clip_export, "render", render)
+    monkeypatch.setattr(clip_export, "probe", lambda *_: clip_export.Media(640, 360, Fraction(30), 30, False, None))
+    index = db.connect(c.cfg.index_db_path)
+    try:
+        index.execute("INSERT INTO files(id,dest_path,filename,media_type,status,sha256,lat,lon) "
+                      "VALUES(1,?,?,'video','organized',?,40,-105)", (str(path), path.name, file_ops.stable_hash(path)))
+        index.commit()
+    finally:
+        index.close()
+    with client(c) as web:
+        base = "/api/clip-export"
+        assert web.get(f"{base}/sources/1").status_code == 401
+        login_desktop(web, c)
+        item = web.get(f"{base}/sources/1").json()["sources"][0]
+        job = web.post(base, json={"ranges": [{"file_id": 1, "version": item["version"],
+                                              "start_s": 0, "end_s": 1}]}).json()["job_id"]
+        try:
+            assert started.wait(3)
+            assert c.request_quit()["busy"]
+            assert any(j["kind"] == "clip" for j in c.active())
+        finally:
+            release.set()
+        deadline = time.monotonic() + 5
+        while c.active() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert web.get(f"{base}/download/{job}").content == b"exported bytes"
+        with c.jobs.download_clip(job):
+            assert c.request_quit()["busy"]
+            assert c.request_quit(wait=True)["closing"]
+            assert not stopped.wait(0.1)
+            assert output.is_file()
+        assert stopped.wait(5)
+        assert c.closed and not output.exists() and path.read_bytes() == b"input"
 
 
 def test_desktop_compresses_ui_assets_before_library_setup(paths):

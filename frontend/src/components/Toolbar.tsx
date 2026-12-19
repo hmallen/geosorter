@@ -29,6 +29,7 @@ interface ToolbarProps {
   // management actions are hidden and only the view-only controls (Locations, the
   // inbox badge) plus the Log-in control render.
   admin: boolean
+  exporting: boolean
   onDone: () => void
   // file_ids of panoramas that still want a stitch (capture_kind panorama, has
   // tiles, stitch_status !== 'ok'); labels the "Unstitched panoramas (N)" button.
@@ -66,6 +67,7 @@ export default function Toolbar({
   reviewInbox = false,
   onOpenMarkers,
   admin,
+  exporting,
   onDone,
   stitchTargets,
   onOpenNoGps,
@@ -109,7 +111,7 @@ export default function Toolbar({
   const { job, running, total, start } = useOrganizeJob(afterRun)
   const { undo, undoing, startUndo } = useUndoJob(afterRun)
   const { rescan, rescanning, startRescan } = useRescanJob(afterRun)
-  const busy = running || undoing || rescanning
+  const busy = running || undoing || rescanning || exporting
   // Write the ref in an effect (not during render — react-hooks/refs) so the inbox poll
   // suspends while a destructive job runs OR while the viewer is not admin (the badge is
   // hidden for non-admins, so polling for it would be wasted /api/inbox traffic).
@@ -257,7 +259,7 @@ export default function Toolbar({
             <span className="tb-sep" aria-hidden="true" />
             <div className="tb-group">
               {noGpsCount > 0 && (
-                <button onClick={onOpenNoGps} title="Place captures that arrived without GPS">
+                <button onClick={onOpenNoGps} disabled={exporting} title="Place captures that arrived without GPS">
                   <PinOffIcon className="tb-ico" />
                   No GPS
                   <span className="tb-count">{noGpsCount}</span>
@@ -266,6 +268,7 @@ export default function Toolbar({
               {duplicatesCount > 0 && (
                 <button
                   onClick={onOpenDuplicates}
+                  disabled={exporting}
                   title="Review inbox captures skipped as duplicates of organized files"
                 >
                   <CopyIcon className="tb-ico" />

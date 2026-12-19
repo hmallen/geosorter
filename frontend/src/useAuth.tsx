@@ -61,7 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   // The bearer-injecting fetch, wrapped to self-heal a stale token: a 401 means the
-  // token is no longer valid (only the guarded mutating routes 401 — reads never do),
+  // token is no longer valid (including when fetching a private clip),
   // e.g. after a server restart cleared the in-memory store. Drop it so the UI returns
   // to logged-out instead of showing admin controls whose every action 401s.
   const authFetch = useMemo<typeof fetch>(() => {

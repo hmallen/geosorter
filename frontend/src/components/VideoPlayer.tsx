@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { posterUrl, videoUrl } from '../api'
 import { formatMarkerTime, parseMarkerTime, type MarkerDraft, type VideoMarker } from '../videoMarkers'
+import MarkerDelete from './MarkerDelete'
+import ClipEditor from './ClipEditor'
+import type { ClipExport } from '../useClipExport'
 
 interface Props {
   videoRef: RefObject<HTMLVideoElement | null>
   path: string
+  filename: string
+  fileId: number
+  flightTitle?: string
+  clipExport?: ClipExport
   initiallyPaused: boolean
   onEnded: () => void
   markers: VideoMarker[]
@@ -58,7 +65,7 @@ function MarkerDialog({ initial, duration, onSave, onClose }: {
   </dialog>
 }
 
-export default function VideoPlayer({ videoRef, path, initiallyPaused, onEnded, markers, markersAvailable, canEditMarkers,
+export default function VideoPlayer({ videoRef, path, filename, fileId, flightTitle, clipExport, initiallyPaused, onEnded, markers, markersAvailable, canEditMarkers,
   markerError, onRetryMarkers, onSaveMarker, onDeleteMarker }: Props) {
   const root = useRef<HTMLDivElement>(null)
   const scrubResume = useRef<boolean | null>(null)
@@ -72,11 +79,9 @@ export default function VideoPlayer({ videoRef, path, initiallyPaused, onEnded, 
   const [fullscreen, setFullscreen] = useState(false)
   const [controlsHidden, setControlsHidden] = useState(false)
   const [showMarkers, setShowMarkers] = useState(false)
+  const [clipTime, setClipTime] = useState<number | null>(null)
   const [editor, setEditor] = useState<(MarkerDraft & { id?: number }) | null>(null)
-  const [deleteId, setDeleteId] = useState<number | null>(null)
-  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const deletePending = useRef(false)
 
   useEffect(() => {
     const changed = () => {
@@ -99,7 +104,7 @@ export default function VideoPlayer({ videoRef, path, initiallyPaused, onEnded, 
         // Keep controls available while using them, including keyboard focus,
         // an active seek gesture, and marker editing or delete confirmation.
         if (hoveringControls || controls?.querySelector(':focus-visible') ||
-            scrubResume.current !== null || editor || deleteId !== null) {
+            scrubResume.current !== null || editor || player.querySelector('dialog[open]')) {
           scheduleHide()
         } else setControlsHidden(true)
       }, 3000)
@@ -126,7 +131,7 @@ export default function VideoPlayer({ videoRef, path, initiallyPaused, onEnded, 
       player.removeEventListener('focusin', reveal)
       player.removeEventListener('focusout', scheduleHide)
     }
-  }, [fullscreen, editor, deleteId])
+  }, [fullscreen, editor])
 
   const play = () => {
     const video = videoRef.current
@@ -172,14 +177,6 @@ export default function VideoPlayer({ videoRef, path, initiallyPaused, onEnded, 
     setEditor(null)
     if (editorResume.current && videoRef.current?.isConnected) play()
     editorResume.current = false
-  }
-  const remove = async (id: number) => {
-    if (!onDeleteMarker || deletePending.current) return
-    deletePending.current = true
-    setDeleting(true); setError(null)
-    try { await onDeleteMarker(id); setDeleteId(null) }
-    catch (e) { setError(String(e)) }
-    finally { deletePending.current = false; setDeleting(false) }
   }
   const toggleFullscreen = async () => {
     try {
@@ -249,22 +246,26 @@ export default function VideoPlayer({ videoRef, path, initiallyPaused, onEnded, 
         <button className="video-icon-button" onClick={() => void toggleFullscreen()} aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen video'} title={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}>⛶</button>
         {markersAvailable && <>
           {canEditMarkers && onSaveMarker && <button onClick={() => beginEditor()} disabled={!duration}>＋ Add marker</button>}
-          <button aria-expanded={showMarkers} onClick={() => setShowMarkers((v) => !v)}>Markers ({markers.length})</button>
+          <button aria-expanded={showMarkers} aria-controls="player-markers" onClick={() => setShowMarkers((v) => !v)}>Markers ({markers.length})</button>
         </>}
+        {clipExport && <button className="clip-open" onClick={() => {
+          videoRef.current?.pause()
+          setClipTime(videoRef.current?.currentTime ?? 0)
+        }}>Export clip</button>}
       </div>
       {markerError && <p role="alert">{markerError} <button onClick={onRetryMarkers}>Retry markers</button></p>}
       {error && <p role="alert">{error}</p>}
-      {showMarkers && <div className="video-marker-list">
+      {showMarkers && <div className="video-marker-list" id="player-markers">
         {markers.length === 0 && <p>No markers yet.</p>}
         <ul className="marker-list">{markers.map((marker) => <li key={marker.id}>
           <button className="marker-jump" onClick={() => seek(marker.time_s)}><time>{formatMarkerTime(marker.time_s)}</time><span>{marker.note || 'Untitled marker'}</span></button>
           {canEditMarkers && onSaveMarker && <button aria-label={`Edit marker at ${formatMarkerTime(marker.time_s)}`} onClick={() => beginEditor(marker)}>Edit</button>}
-          {canEditMarkers && onDeleteMarker && (deleteId === marker.id ? <div className="marker-delete-confirm">
-            <span>Delete marker?</span><button disabled={deleting} onClick={() => void remove(marker.id)}>Confirm delete</button><button disabled={deleting} onClick={() => setDeleteId(null)}>Cancel</button>
-          </div> : <button aria-label={`Delete marker at ${formatMarkerTime(marker.time_s)}`} onClick={() => setDeleteId(marker.id)}>Delete</button>)}
+          {canEditMarkers && onDeleteMarker && <MarkerDelete filename={filename} marker={marker} onDelete={onDeleteMarker} />}
         </li>)}</ul>
       </div>}
     </div>
     {editor && onSaveMarker && <MarkerDialog initial={editor} duration={duration} onSave={onSaveMarker} onClose={closeEditor} />}
+    {clipExport && clipTime !== null && <ClipEditor fileId={fileId} path={path} time={clipTime}
+      title={flightTitle ?? filename} manager={clipExport} onClose={() => setClipTime(null)} />}
   </div>
 }

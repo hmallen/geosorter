@@ -24,7 +24,7 @@ import LoadingImage from './LoadingImage'
 interface Props {
   files: LibraryFeature[]
   onRetryMap?: () => void
-  // Flight assignments are inferred from the whole app-filtered library (before map
+  // Flight assignments are inferred from the whole library (before filters and map
   // bounds), so a viewport subset cannot split or renumber a flight while panning.
   flightCatalog: FlightCatalog
   // The panel groups + filters its files, so the displayed order differs from the raw
@@ -437,9 +437,8 @@ export default function FileListPanel({
             }
             if (item.kind === 'flight-header') {
               const active = item.flightKey === activeFlight?.key
-              const count = item.visibleCount === item.totalCount
-                ? `${item.totalCount} video${item.totalCount === 1 ? '' : 's'}`
-                : `${item.visibleCount} of ${item.totalCount} videos in view`
+              const visible = item.visibleCount === item.totalCount
+                ? '' : ` · ${item.visibleCount} of ${item.totalCount} in view`
               return (
                 <div
                   key={item.key}
@@ -449,7 +448,7 @@ export default function FileListPanel({
                   style={{ transform: `translateY(${vrow.start}px)` }}
                 >
                   <strong>{item.label}</strong>
-                  <small>{count}</small>
+                  <small>{item.summary}{visible}</small>
                 </div>
               )
             }

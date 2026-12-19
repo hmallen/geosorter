@@ -105,7 +105,8 @@ to return to the current viewport when the connection is back.
 - [uv](https://docs.astral.sh/uv/) for the recommended Python workflow
 - Node.js and npm to build or develop the web interface
 - ExifTool 12.24 or newer for DJI photo and video metadata
-- FFmpeg and ffprobe for video inspection, posters, previews, and HEVC proxies
+- FFmpeg and ffprobe for inspection, posters, previews, HEVC proxies, and clip
+  export. Export needs the `libx264` encoder and AAC for clips with sound.
 - Optional: Hugin CLI tools for stitched panorama heroes
 
 ExifTool, `ffmpeg`, and `ffprobe` must be available on `PATH`. Hugin can be on
@@ -297,6 +298,21 @@ The **Process Inbox** panel scans the configured inbox and lets you import every
 capture or only selected capture groups. Progress is shown in the toolbar, and the
 library refreshes when the job finishes.
 
+### Find a flight
+
+Enable **Subgroup videos by flight** in the file list to see headings such as
+**Boulder · Jul 4, 9:15 AM** and **2 clips · 12 s**. GeoSorter groups ordinary
+videos that overlap or start within two seconds of the latest ending recording.
+It uses the first capture's local clock and the most common named place, with
+the earliest occurrence breaking ties. Missing details fall back to the date
+or filename. A year, seconds or a number distinguish similar titles.
+
+The title and recorded duration use the entire flight. Panning, filtering and
+favorites change the visible count. Flight titles appear in the viewer and
+marker search and update after a re-tag. Creating a title never renames a file.
+
+### Manage video markers
+
 In an organized video, **Add marker** pauses at the current position and opens a
 timestamp-and-note editor. Enter seconds, `MM:SS`, or `HH:MM:SS` (fractional seconds
 are supported), optionally add a note, and select **Save**. The video resumes only
@@ -304,13 +320,45 @@ if it was playing before the editor opened. Markers appear on the seek bar and i
 the player's **Markers** list, where administrators can edit or delete them.
 The same controls work in the flight-map video window and fullscreen.
 
-The toolbar's **Markers** browser searches saved timestamps across the entire
-library, including videos outside the current map or filters. Selecting a marker
-opens its video paused at that timestamp, retaining the full flight's navigation.
-Markers are shared library annotations: everyone can view them; changes require
-an admin login when a password is configured. Identical video content shares its
-markers, which survive moves and re-imports. Notes are stored in the local index
-database, so include that database in backups.
+The toolbar's **Markers** browser searches flight titles, filenames, places,
+dates and notes across the library, including videos outside the current map or
+filters. Select a marker to open its video paused at that timestamp. To remove a
+marker directly, choose **Delete** beside it, check the filename, timestamp and
+note, then choose **Confirm delete**. This removes the marker from **all
+identical copies**. The videos are unchanged.
+
+Everyone can view markers. Changes require an admin login when a password is
+configured. Markers survive moves and re-imports. Include the local index
+database in backups to preserve them.
+
+### Export a clip across recordings
+
+1. Open an organized video or jump to a marker, then choose **Export clip**.
+   The initial selection covers up to five seconds on either side of the playhead.
+2. Choose the **In point** and **Out point** recordings. Seek in the preview and
+   choose **Set in** or **Set out**, enter a timestamp, or choose **Use marker…**.
+   For example, select the approach in the first file and a crossing in the next.
+   Cuts snap to the nearest frame. The out point is the first frame excluded.
+3. Check **Clip sequence** and use **Preview join** or **Loop preview**. Flight
+   membership is inferred. Check the order before confirming a join, especially
+   for numbered DJI continuations without individual capture times. Gaps are
+   skipped and overlapping footage from both files is retained.
+4. Choose whether to include audio, then **Export MP4**. You can close the viewer,
+   keep browsing, cancel the export or reload the same tab. Wait for encoding to
+   finish before moving library files. Choose **Download MP4** to save `clip.mp4`.
+
+Exports run locally from the original MP4 or MOV recordings. One clip can span
+up to **16 consecutive files and 30 minutes**. Use ordinary 8-bit SDR H.264 or
+HEVC video with the same resolution and constant frame rate. The result is an
+H.264 MP4 with optional stereo AAC. Silent sections stay silent. Turn audio off
+if a source's sound format is unsupported.
+
+The download excludes source location tags, subtitles, flight telemetry and marker
+notes. Visible landmarks, text in the picture and recorded sound can still identify
+a location. The originals and annotations stay unchanged. Save the result before
+quitting GeoSorter. Temporary downloads expire after 30 minutes and only the
+three most recent completed exports are retained. See the [clip export details](docs/clip-export.md)
+for formats, timing, storage and troubleshooting.
 
 ## Admin password and network access
 
@@ -322,7 +370,8 @@ uv run geosorter set-admin-password
 ```
 
 With a password set, unauthenticated users can browse the library but cannot organize,
-undo, rescan, assign locations, re-tag files, or start stitches.
+undo, rescan, assign locations, re-tag files, start stitches, change markers, or
+create and download clips.
 
 The server binds to loopback by default. Binding another address exposes the library's
 media and GPS coordinates to that network:

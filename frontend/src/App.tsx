@@ -11,6 +11,8 @@ import DuplicatesPanel from './components/DuplicatesPanel'
 import RepairPanel from './components/RepairPanel'
 import TimelineScrubber from './components/TimelineScrubber'
 import MarkersPanel from './components/MarkersPanel'
+import ClipStatus from './components/ClipStatus'
+import { useClipExport } from './useClipExport'
 import { useVideoMarkers } from './useVideoMarkers'
 import type { VideoMarker } from './videoMarkers'
 import { buildPlaces } from './locationFilter'
@@ -90,7 +92,11 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
   // is configured (open app) or the user has logged in. The management controls below
   // are passed down only when isAdmin, so a view-only viewer never sees them.
   const { isAdmin, authFetch } = useAuthContext()
+  const clipExport = useClipExport()
   const { features, reload, loading: libraryLoading, error: libraryError } = useLibrary()
+  // Visibility affects thumbnails and counts only. A hidden recording can join
+  // two visible ones and contribute to both the title and an exported cut.
+  const flightCatalog = useMemo(() => buildFlightCatalog(features), [features])
   // Shareable URL state (feature 2): the load-time hash, parsed ONCE (lazy
   // initializer) here in App because its fields seed the filter states below;
   // view/place/cap are applied by useUrlState's restore-once effect after the
@@ -213,7 +219,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
       setTrack({
         contextKey,
         flight: lightbox.flight !== null,
-        label: lightbox.flight?.label ?? current.properties.filename,
+        label: flightCatalog.assignments.get(current.properties.id)?.label ?? lightbox.flight?.label ?? current.properties.filename,
         tracks: payload.tracks,
         totalCount: payload.totalCount,
         unavailableCount: payload.unavailableCount,
@@ -314,16 +320,10 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
     ])
   }, [features, favoritesOnly, favOverrides, dateRange, tripBBox])
 
-  // Infer flight identity over the entire app-filtered library BEFORE map bounds are
-  // applied. FileListPanel then shows only each group's in-view members, so panning
-  // cannot split or renumber a flight merely because an intermediate clip leaves view.
-  const flightCatalog = useMemo(() => buildFlightCatalog(visible), [visible])
-  const fullFlightCatalog = useMemo(() => buildFlightCatalog(features), [features])
-
   function openVideoMarker(marker: VideoMarker) {
     const feature = features.find((f) => f.properties.id === marker.file_id)
     if (!feature) return
-    const selection = selectionForCatalogFlight(fullFlightCatalog, marker.file_id)
+    const selection = selectionForCatalogFlight(flightCatalog, marker.file_id)
       ?? { files: [feature], index: 0, flight: null }
     trackRequest.current++
     setTrack(null)
@@ -461,6 +461,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
     lightboxLive?.properties.media_type === 'video' ? lightboxLive.properties.id : null,
     features, authFetch,
   )
+  const currentFlight = lightboxLive ? flightCatalog.assignments.get(lightboxLive.properties.id) : undefined
   // Effective favorite state for the heart: the live feature's server truth with
   // any optimistic override winning on top.
   const lightboxIsFavorite = useMemo(() => {
@@ -497,6 +498,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
         onDesktopSettings={onDesktopSettings}
         reviewInbox={reviewInbox}
         admin={isAdmin}
+        exporting={clipExport.running}
         onDone={handleChanged}
         stitchTargets={panoramaTargets}
         onOpenNoGps={() => setShowNoGps((v) => !v)}
@@ -669,7 +671,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
         // Mounted fresh per open, so the panel's auto-scan reruns and a reopened
         // panel never shows a stale broken list.
         <RepairPanel
-          busy={assigning}
+          busy={assigning || clipExport.running}
           onClose={() => setShowRepair(false)}
           onChanged={handleChanged}
         />
@@ -721,6 +723,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
         />
       )}
       {showMarkers && <MarkersPanel markers={videoMarkers.all} features={features}
+        flights={flightCatalog.assignments} onDelete={isAdmin ? videoMarkers.remove : undefined}
         loading={videoMarkers.loading} error={videoMarkers.error} onRetry={videoMarkers.reload}
         onClose={() => setShowMarkers(false)} onPick={openVideoMarker} />}
       {showTimeline && (
@@ -774,7 +777,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
           track?.pip && track.flight ? () => fitTracks(track.tracks) : undefined
         }
         onRetag={
-          isAdmin
+          isAdmin && !clipExport.running
             ? (file) => {
                 // Mutually exclusive with No-GPS assign placement (see onPickOnMap).
                 cancelAssign()
@@ -785,6 +788,8 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
       />
       {lightbox && (
         <Lightbox
+          flightTitle={currentFlight?.label}
+          clipExport={isAdmin && currentFlight ? clipExport : undefined}
           markers={videoMarkers.markers}
           markersAvailable={Boolean(lightboxLive?.properties.media_type === 'video')}
           canEditMarkers={isAdmin && Boolean(lightboxLive)}
@@ -860,6 +865,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
           }}
         />
       )}
+      {isAdmin && clipExport.id && <ClipStatus manager={clipExport} />}
     </div>
   )
 }

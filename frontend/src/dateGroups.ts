@@ -40,6 +40,7 @@ export type RowItem =
       key: string
       flightKey: string
       label: string
+      summary: string
       visibleCount: number
       totalCount: number
     }
@@ -61,8 +62,10 @@ export function partsFrom(s: string | null | undefined): DateParts | null {
   if (!m) return null
   const month = Number(m[2])
   const day = Number(m[3])
+  const year = Number(m[1])
   if (month < 1 || month > 12 || day < 1 || day > 31) return null
-  return { year: Number(m[1]), month, day }
+  if (day > 28 && new Date(Date.UTC(year, month - 1, day)).getUTCDate() !== day) return null
+  return { year, month, day }
 }
 
 // Capture date: prefer the full local timestamp, fall back to the date-only local_date.

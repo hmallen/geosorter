@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { deleteVideoMarker, fetchVideoMarkers, formatMarkerTime, groupMarkers, parseMarkerTime, saveVideoMarker, type VideoMarker } from './videoMarkers'
 import type { LibraryFeature } from './types'
+import { buildFlightIndex } from './flightGroups'
 
 const marker = (id: number, time_s: number, file_id = 1, note = ''): VideoMarker =>
   ({ id, time_s, file_id, note, created_at: '', updated_at: '' })
@@ -24,6 +25,24 @@ it('groups across the full library, filters notes, sorts dates and timestamps, a
   expect(groups[1].markers.map((m) => m.id)).toEqual([2, 1])
   expect(groupMarkers(groups.flatMap((g) => g.markers), features, 'MOUNTAIN')[0].markers[0].id).toBe(3)
   expect(groupMarkers(groups.flatMap((g) => g.markers), features, '1.mp4')[0].markers).toHaveLength(2)
+})
+
+it('matches the full flight title even when the marked recording has no place', () => {
+  const files = [1, 2].map((id) => ({ properties: { id, filename: `${id}.mp4`, media_type: 'video',
+    place_string: id === 1 ? 'Boulder' : null, capture_ts_local: `2024-07-04T09:15:0${id}Z`, duration_s: 1,
+  } }) as LibraryFeature)
+  const groups = groupMarkers([marker(3, 0, 2)], files, 'boulder · jul 4', buildFlightIndex(files))
+  expect(groups[0].title).toBe('Boulder · Jul 4, 9:15 AM')
+  expect(groups[0].file.properties.filename).toBe('2.mp4')
+})
+
+it('refreshes an already deleted marker but rejects an unauthorized or failed delete', async () => {
+  const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 404 }))
+  await expect(deleteVideoMarker(fetchFn, 7)).resolves.toBeUndefined()
+  for (const status of [401, 403, 503]) {
+    fetchFn.mockResolvedValue(new Response(null, { status }))
+    await expect(deleteVideoMarker(fetchFn, 7)).rejects.toThrow(String(status))
+  }
 })
 
 it('uses the supplied authenticated fetch and preserves blank notes and fractional timestamps', async () => {
