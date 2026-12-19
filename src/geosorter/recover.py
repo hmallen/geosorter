@@ -24,12 +24,12 @@ crash-safe move log blindly — it consumes the collision ``moves`` rows by desi
 
 from __future__ import annotations
 
-import os
+import ntpath
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, metadata, move_engine, organize, pathing
+from . import db, file_ops, metadata, move_engine, organize, pathing
 
 _RECOVER_SUBDIR = "_recovered_collisions"
 _REPORT_NAME = "recovery-report.txt"
@@ -104,7 +104,8 @@ def find_collisions(index: sqlite3.Connection) -> list[Collision]:
             crow = index.execute(
                 "SELECT source_path FROM moves WHERE dest_path=? LIMIT 1", (dest,)
             ).fetchone()
-        orig_name = Path(_strip(crow[0])).name
+        # Historical source paths can still be Windows paths on a POSIX host.
+        orig_name = ntpath.basename(_strip(crow[0]))
         collisions.append(
             Collision(
                 dest=dest,
@@ -120,25 +121,20 @@ def find_collisions(index: sqlite3.Connection) -> list[Collision]:
 def _relocate(src: str, dst: Path, *, same_volume: bool) -> None:
     """Move ``src`` -> ``dst`` without logging a ``moves`` row.
 
-    Same-volume is an atomic ``os.replace`` (the inbox and library share a volume in
-    every real deployment). The cross-volume fallback is a verified copy + delete so the
-    survivor is never lost if the source and destination are on different drives.
+    Both strategies refuse occupied targets. On separate volumes keep the
+    sole survivor until both files pass verification under open handles.
     """
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     if same_volume:
-        os.replace(src, dst)
+        file_ops.publish_new(src, dst)
         return
-    src_sha = move_engine.sha256_file(src)
-    try:
-        move_engine._copy_file(src, str(dst))
-        if move_engine.sha256_file(str(dst)) != src_sha:
+    src_sha = file_ops.stable_hash(src)
+    with file_ops.staging_file(dst) as stage:
+        move_engine._copy_file(src, stage)
+        if file_ops.stable_hash(stage) != src_sha:
             raise OSError(f"verify mismatch relocating {src} -> {dst}")
-    except OSError:
-        # Never leave a partial/unverified copy behind: it would make `target.exists()`
-        # skip this survivor on a re-run even though the source was never removed.
-        move_engine._cleanup(str(dst))
-        raise
-    os.remove(src)
+        file_ops.publish_new(stage, dst)
+    file_ops.remove_verified(src, dst, src_sha)
 
 
 def _write_report(cfg, report: RecoveryReport) -> str:

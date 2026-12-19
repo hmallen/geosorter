@@ -15,7 +15,6 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from starlette.staticfiles import StaticFiles
 
 from . import __version__, api, auth, bootstrap, config, db, derived, repair
 from .desktop_config import (checked_folder, index_version, mark_upgrade, prepare_upgrade,
@@ -336,7 +335,7 @@ class QuitRequest(BaseModel):
 def create_desktop_app(controller: DesktopController, *, origin: str, spa_dir=None):
     c = controller
     spa = Path(spa_dir) if spa_dir else Path(__file__).parent / "webui"
-    static = StaticFiles(directory=spa, html=True, check_dir=False)
+    static = api.web_assets(spa)
 
     @asynccontextmanager
     async def lifespan(app):

@@ -405,3 +405,76 @@ def test_init_geonames_schema_columnar_fallback(tmp_path):
         assert "geonames_rtree" not in tnames
     finally:
         conn.close()
+
+
+def _make_v7_with_history(tmp_path):
+    conn = db.connect(tmp_path / "v7.db")
+    db.init_index_schema(conn)
+    conn.executescript("""
+        UPDATE schema_version SET version=7;
+        DROP TABLE moves;
+        CREATE TABLE moves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_id INTEGER REFERENCES files(id), batch_id TEXT NOT NULL,
+            source_path TEXT NOT NULL, dest_path TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL, dest_sha256 TEXT,
+            status TEXT NOT NULL, started_at TEXT, completed_at TEXT,
+            UNIQUE(source_path, source_sha256)
+        );
+        INSERT INTO files(id, dest_path, filename, media_type, sha256, status, batch_id)
+            VALUES (9, 'lib/v.mp4', 'v.mp4', 'video', 'video', 'organized', 'first');
+        INSERT INTO file_companions(primary_file_id, dest_path, companion_type)
+            VALUES (9, 'lib/v.SRT', 'srt');
+        INSERT INTO moves VALUES
+            (21,9,'first','in/v.mp4','lib/v.mp4','video','video','source_deleted','a','b'),
+            (22,NULL,'first','in/v.SRT','lib/v.SRT','side','side','source_deleted','a','b');
+        INSERT INTO video_markers(sha256, time_s, note) VALUES ('video', 1.25, 'view');
+        INSERT INTO favorites(sha256) VALUES ('video');
+    """)
+    return conn
+
+
+def test_v7_move_migration_retains_ids_links_history_and_annotations(tmp_path):
+    from contextlib import closing
+
+    with closing(_make_v7_with_history(tmp_path)) as conn:
+        history = conn.execute("SELECT * FROM moves ORDER BY id").fetchall()
+        db.init_index_schema(conn)
+        db.init_index_schema(conn)
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (db.SCHEMA_VERSION,)
+        assert conn.execute("SELECT * FROM moves ORDER BY id").fetchall() == [
+            (*row, None) for row in history
+        ]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT primary_file_id FROM file_companions").fetchone() == (9,)
+        assert conn.execute("SELECT sha256 FROM favorites").fetchone() == ("video",)
+        assert conn.execute("SELECT note FROM video_markers").fetchone() == ("view",)
+        inserted = conn.execute(
+            "INSERT INTO moves(batch_id,source_path,dest_path,source_sha256,status) "
+            "VALUES ('next','in/v.SRT','lib/v_2.SRT','side','pending')"
+        )
+        assert inserted.lastrowid == 23
+
+
+def test_interrupted_move_migration_preserves_previous_schema_and_rows(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    import pytest
+
+    with closing(_make_v7_with_history(tmp_path)) as conn:
+        def stop_drop(action, table, *_):
+            if action == sqlite3.SQLITE_DROP_TABLE and table == "moves_before_v8":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(stop_drop)
+        with pytest.raises(sqlite3.DatabaseError):
+            db.init_index_schema(conn)
+        conn.set_authorizer(None)
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (7,)
+        assert conn.execute("SELECT COUNT(*) FROM moves").fetchone() == (2,)
+        assert "partial_path" not in {r[1] for r in conn.execute("PRAGMA table_info(moves)")}
+        db.init_index_schema(conn)
+        assert conn.execute("SELECT COUNT(*) FROM moves").fetchone() == (2,)
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)

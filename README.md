@@ -23,6 +23,12 @@ place.
 
 ## Install and run on Windows
 
+**Release status** · The 0.2.3 build is for internal testing until clean
+Windows acceptance is complete. The project withdrew the 0.2.2 downloads
+while its [FFmpeg source review](docs/ffmpeg-redistribution.md#withdrawn-022) remains
+open. That version also has [known import and undo risks](docs/reviews/2026-12-15/README.md).
+Keep independent copies of your originals.
+
 The Windows x64 desktop preview includes the Python runtime, built web interface,
 ExifTool, FFmpeg, and ffprobe. You do not need to install Python, uv, Node.js, or
 these media tools separately to use a packaged build.
@@ -76,11 +82,20 @@ are stored in per-user application data and are shared by the installer and ZIP.
 The ZIP is not a self-contained portable library. Updating or uninstalling the
 application preserves your settings, catalog, and media.
 
-Preview status, known limitations, and build/release instructions are tracked in
-[`docs/windows-preview-release.md`](docs/windows-preview-release.md).
+See [Windows preview status and release checks](docs/windows-preview-release.md).
+The 0.2.3 candidate uses a source-built FFmpeg and FFprobe. The matching
+`GeoSorter-FFmpeg-9.0.1-source.zip` contains the sources, notices and build
+scripts for those two tools. See the [redistribution review](docs/ffmpeg-redistribution.md)
+for the separate status of 0.2.2. Extract application ZIPs into fresh folders.
+The source tree contains the 0.2.3 fixes. Back up your catalog before upgrading.
+The desktop saves an additional backup before migrating to catalog version 8.
+For a source or CLI upgrade, close GeoSorter and back up the catalog and
+configuration yourself before running the new code.
 
-The map uses hosted OpenFreeMap tiles. Organizing and browsing cached media are local,
-but displaying the basemap requires an internet connection.
+The map uses CARTO Dark Matter by default and Esri World Imagery for satellite
+view. These backgrounds need an internet connection. If the map is unavailable,
+the file list shows all local captures that match your filters. Choose **Retry map**
+to return to the current viewport when the connection is back.
 
 ## Install from source
 
@@ -215,10 +230,33 @@ The first destructive run asks for confirmation. Captures are filed under:
 <library_root>/<Place>/<YYYY-MM-DD>/<YYYY-MM-DD>_<HH-MM-SS>_<DJI filename>
 ```
 
-geosorter groups primary media with companions such as DNG, LRF, SRT, panorama
-frames, and retained hyperlapse frames. Cross-volume moves copy and verify the bytes
-before deleting the source, and each move is recorded so interrupted runs can be
-resumed safely.
+GeoSorter groups primary media with DNG, LRF, SRT, panorama frames, and retained
+hyperlapse frames. Wait for uploads to finish before starting an import. Windows
+blocks writers while GeoSorter verifies files for removal. POSIX locks are advisory
+and some network shares provide limited locking or file identity information.
+
+### Recovering an interrupted import
+
+- **Retry** by running `organize` again with the same folders and catalog. GeoSorter
+  resumes the saved capture, including sidecars already moved. It can replace a
+  missing verified copy from the matching inbox file. An occupied destination
+  gets a shared suffix for the capture or a conflict if it was reserved earlier.
+- **If a file changed**, keep both versions. Review the reported paths before
+  trying again. If an upload finished during copying, a retry may leave the earlier
+  copy in place and file the completed group under a fresh name.
+- **Verify** with `uv run geosorter verify-library`. This checks recorded files and
+  companion links. Resolve missing, changed or incomplete records before deleting
+  backups. A successful check cannot identify files lost before cataloging.
+- **Undo** checks each capture as a group and stops on conflicting edits. For an
+  accepted repair it returns the repaired video to the inbox. The original stays
+  under `<library_root>/_repair/backups/`.
+- **Repair** shows **could not verify** if a tool or drive fails. Check the
+  connection and `ffprobe`, then scan again. **Remove entry** only clears the
+  stale record for a missing primary. **Delete** removes the confirmed broken
+  file and its linked companions after the import hashes are checked.
+- **Rescan** only with the original library connected. If the drive identity cannot
+  be confirmed, reconnect it and retry. An older catalog may need one matching
+  indexed file restored from backup to confirm the folder.
 
 Captures without a usable GPS location are quarantined instead of guessed. A nearby
 capture can supply an inferred location when it falls within
@@ -310,7 +348,7 @@ path shown in **Settings & Help** so the CLI operates on the same library.
 | `geosorter undo --batch ID` | Undo a specific batch |
 | `geosorter rescan --dry-run` | Preview stale index rows for files no longer present in the library |
 | `geosorter rescan` | Remove those stale rows from the index; never deletes or moves media |
-| `geosorter verify-library` | Recompute stored hashes to detect missing or changed library files |
+| `geosorter verify-library` | Check hashes, missing files, interrupted moves and companion links |
 | `geosorter warm-proxies --all` | Pre-generate thumbnails, posters, and H.264 proxies for existing HEVC media |
 | `geosorter clear-derived-cache` | Clear local thumbnails/posters/previews so they regenerate; keeps expensive proxies and stitches |
 | `geosorter recover-collisions --dry-run` | Preview recovery for libraries affected by the historical recycled-filename collision |

@@ -30,7 +30,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from . import db, pathing
+from . import db, file_ops, library_guard, pathing
 
 
 @dataclass
@@ -41,8 +41,8 @@ class RescanReport:
     kept: int = 0
     pruned: int = 0
     dry_run: bool = False
-    warnings: list[str] = field(default_factory=list)   # primary present, companion missing
-    orphaned: list[str] = field(default_factory=list)    # primary missing, companion left on disk
+    warnings: list[str] = field(default_factory=list)  # primary present, companion missing
+    orphaned: list[str] = field(default_factory=list)  # primary missing, companion left on disk
 
 
 # Shared long-path prefix handling (single UNC-aware implementation).
@@ -62,59 +62,82 @@ def run_rescan(cfg, *, dry_run: bool = False, progress=None) -> RescanReport:
     db.init_index_schema(index)
     report = RescanReport(dry_run=dry_run)
     try:
-        rows = index.execute(
-            "SELECT id, dest_path, batch_id FROM files ORDER BY id"
-        ).fetchall()
-        for file_id, dest_path, batch_id in rows:
+        if index.execute("SELECT 1 FROM files LIMIT 1").fetchone() is None:
+            return report
+        root = cfg.library_root
+        expected = library_guard.identify(index, root, remember=not dry_run)
+        # Record which catalog snapshot was scanned. A concurrently completed
+        # import/retag must not be pruned using a stale path.
+        version = index.execute("PRAGMA data_version").fetchone()[0]
+        rows = index.execute("SELECT id, dest_path, batch_id FROM files ORDER BY id").fetchall()
+        unfinished = {
+            r[0]
+            for r in index.execute(
+                "SELECT dest_path FROM moves WHERE status<>'source_deleted' "
+                "UNION SELECT dest_path FROM repair_pending"
+            )
+        }
+        candidates = []
+        for file_id, dest, batch_id in rows:
             report.checked += 1
-            name = os.path.basename(_strip(dest_path))
+            name = os.path.basename(_strip(dest))
             if progress is not None:
                 progress(f"  {name}")
-
             companions = [
                 r[0]
                 for r in index.execute(
-                    "SELECT dest_path FROM file_companions WHERE primary_file_id=?",
-                    (file_id,),
+                    "SELECT dest_path FROM file_companions WHERE primary_file_id=?", (file_id,)
                 )
             ]
-
-            if os.path.exists(_strip(dest_path)):
+            library_guard.check_member(root, dest)
+            for companion in companions:
+                library_guard.check_member(root, companion)
+            if any(path in unfinished for path in [dest, *companions]):
                 report.kept += 1
-                for cdest in companions:
-                    if not os.path.exists(_strip(cdest)):
+                report.warnings.append(
+                    f"{name}: incomplete import or repair. Finish recovery before rescanning."
+                )
+                continue
+            if file_ops.lookup(_strip(dest)) is not None:
+                report.kept += 1
+                for companion in companions:
+                    if file_ops.lookup(_strip(companion)) is None:
                         report.warnings.append(
-                            f"{name}: companion missing on disk: {_strip(cdest)}"
+                            f"{name}: companion missing on disk: {_strip(companion)}"
                         )
                 continue
+            candidates.append((file_id, dest, companions, batch_id))
+            report.orphaned.extend(
+                _strip(c) for c in companions if file_ops.lookup(_strip(c)) is not None
+            )
 
-            # Primary missing -> prune. Report any companion still stranded on disk
-            # (never delete it).
-            for cdest in companions:
-                if os.path.exists(_strip(cdest)):
-                    report.orphaned.append(_strip(cdest))
-
-            if dry_run:
-                report.pruned += 1
-            else:
-                _prune(index, file_id, dest_path, companions, batch_id, report)
+        library_guard.check(root, expected)
+        if not dry_run and candidates:
+            with index:
+                index.execute("BEGIN IMMEDIATE")
+                if index.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise ValueError("Catalog changed during rescan. Retry the scan.")
+                for capture in candidates:
+                    prune_capture(index, *capture, commit=False)
+                # Check after staging all changes, including the earliest row,
+                # while a reappearance or drive swap can still roll back all of them.
+                for _, dest, _, _ in candidates:
+                    if file_ops.lookup(_strip(dest)) is not None:
+                        raise OSError(f"File reappeared during rescan: {dest}. Retry the scan.")
+                library_guard.check_prune(index, root, expected)
+        report.pruned = len(candidates)
         return report
     finally:
         index.close()
 
 
-def _prune(index, file_id, primary_dest, companion_dests, batch_id, report) -> None:
-    prune_capture(index, file_id, primary_dest, companion_dests, batch_id)
-    report.pruned += 1
-
-
-def prune_capture(index, file_id, primary_dest, companion_dests, batch_id) -> None:
+def prune_capture(index, file_id, primary_dest, companion_dests, batch_id, *, commit=True) -> None:
     """Delete one capture's index rows; drop the batch's codec tally if it empties.
 
     Removes the group's ``moves`` rows (keyed on the stored ``dest_path`` — the
     primary's plus each companion's) and the ``files`` row (cascading
     ``file_companions`` via the FK ``ON DELETE CASCADE``, with ``foreign_keys=ON``).
-    Committed immediately so a crash leaves a consistent prefix of pruned captures.
+    Rescan defers the commit until it has rechecked the entire library.
     Shared with :mod:`geosorter.repair`'s delete-broken flow, so a repair-panel
     delete and a rescan prune leave identical index state.
     """
@@ -122,7 +145,6 @@ def prune_capture(index, file_id, primary_dest, companion_dests, batch_id) -> No
     placeholders = ",".join("?" * len(dests))
     index.execute(f"DELETE FROM moves WHERE dest_path IN ({placeholders})", dests)
     index.execute("DELETE FROM files WHERE id=?", (file_id,))
-    index.commit()
 
     if batch_id is not None:
         remaining_moves = index.execute(
@@ -133,4 +155,5 @@ def prune_capture(index, file_id, primary_dest, companion_dests, batch_id) -> No
         ).fetchone()
         if remaining_moves is None and remaining_files is None:
             index.execute("DELETE FROM codec_stats WHERE batch_id=?", (batch_id,))
-            index.commit()
+    if commit:
+        index.commit()

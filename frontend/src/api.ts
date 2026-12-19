@@ -7,6 +7,7 @@ import type {
   PlaceResult,
   QuarantineItem,
   RepairCandidate,
+  RepairItem,
 } from './types'
 import type { InboxGroup } from './inboxTree'
 
@@ -225,11 +226,12 @@ async function repairStep<T>(
   fetchFn: typeof fetch,
   step: 'accept' | 'discard' | 'delete',
   id: number,
+  expectedStatus?: RepairItem['status'],
 ): Promise<T> {
   const resp = await fetchFn(`/api/repair/${step}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file_id: id }),
+    body: JSON.stringify({ file_id: id, expected_status: expectedStatus }),
   })
   if (!resp.ok) {
     const detail = await errorDetail(resp)
@@ -255,7 +257,8 @@ export const repairDiscard = (
 export const repairDelete = (
   fetchFn: typeof fetch,
   id: number,
-): Promise<{ file_id: number; deleted: string[] }> => repairStep(fetchFn, 'delete', id)
+  expectedStatus: Exclude<RepairItem['status'], 'unverified'>,
+): Promise<{ file_id: number; deleted: string[] }> => repairStep(fetchFn, 'delete', id, expectedStatus)
 
 // Reversibly exclude/include a broken quarantined capture in the No-GPS backlog.
 // This changes only index visibility; the media remains untouched and repairable.

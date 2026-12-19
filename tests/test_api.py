@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from geosorter import api, db, derived, duplicates, pathing
+from geosorter import api, db, derived, duplicates, library_guard, pathing
 from geosorter.config import Config
 from geosorter.jobs import JobManager
 from geosorter.organize import BatchReport
@@ -66,6 +66,7 @@ def client_and_lib(tmp_path):
     )
     conn = db.connect(index_db, integrity_check=False)
     db.init_index_schema(conn)
+    library_guard.identify(conn, library)
     _seed(conn, dest_path=str(library / "A" / "a.JPG"), filename="a.JPG",
           media_type="photo", status="organized", lat=40.0, lon=-105.0)
     _seed(conn, dest_path=str(library / "B" / "b.JPG"), filename="b.JPG",
@@ -1163,6 +1164,14 @@ def test_spa_mounted_when_dir_exists(tmp_path):
     resp = client.get("/")
     assert resp.status_code == 200
     assert "geosorter" in resp.text  # the mounted index.html is served at the origin
+    script = "const map = 'test';" + " " * 4096
+    (spa / "map.js").write_text(script, encoding="utf-8")
+    compressed = client.get("/map.js", headers={"Accept-Encoding": "gzip"})
+    assert compressed.headers["content-encoding"] == "gzip"
+    assert int(compressed.headers["content-length"]) < len(script)
+    assert compressed.text == script
+    plain = client.get("/map.js", headers={"Accept-Encoding": "identity"})
+    assert "content-encoding" not in plain.headers and plain.text == script
 
 
 def test_video_endpoint_serves_h264_proxy_for_hevc(client_and_lib):

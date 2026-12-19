@@ -139,6 +139,7 @@ def test_keeps_present_files(tmp_path):
     report = organize.run_organize(
         cfg, assume_yes=True, extractor_factory=_factory({"DJI_0001.JPG": _md()})
     )
+    assert report.organized == 1
     before = _total_rows(cfg)
 
     rep = rescan.run_rescan(cfg)

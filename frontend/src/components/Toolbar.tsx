@@ -305,14 +305,20 @@ export default function Toolbar({
           </span>
         )}
         {undo && (
-          <span className="job">
+          <span
+            className={`job${undo.state === 'error' || undo.conflicts.length || undo.failures.length || undo.missing ? ' job--error' : ''}`}
+            title={undo.error ?? [...undo.conflicts, ...undo.failures].join('\n')}
+          >
             {undo.state === 'running'
               ? `undoing ${undo.processed}${undo.current ? ` — ${undo.current}` : ''}`
-              : undo.nothing_to_undo
-                ? 'nothing to undo'
-                : `${undo.state}: restored ${undo.restored}` +
-                  (undo.conflicts.length ? `, conflicts ${undo.conflicts.length}` : '') +
-                  (undo.failures.length ? `, errors ${undo.failures.length}` : '')}
+              : undo.error
+                ? undo.error
+                : undo.nothing_to_undo
+                  ? 'nothing to undo'
+                  : `${undo.state}: restored ${undo.restored}` +
+                    (undo.missing ? `, missing ${undo.missing}` : '') +
+                    (undo.conflicts.length ? `, conflicts ${undo.conflicts.length}` : '') +
+                    (undo.failures.length ? `, errors ${undo.failures.length}` : '')}
           </span>
         )}
         {rescan && (
@@ -322,7 +328,9 @@ export default function Toolbar({
           >
             {rescan.state === 'running'
               ? `rescanning ${rescan.processed}${rescan.current ? ` — ${rescan.current}` : ''}`
-              : `${rescan.state}: pruned ${rescan.pruned}` +
+              : rescan.state === 'error'
+                ? rescan.error || 'Rescan stopped. Check the library connection and retry.'
+                : `${rescan.state}: pruned ${rescan.pruned}` +
                 (rescan.warnings.length ? `, warnings ${rescan.warnings.length}` : '') +
                 (rescan.orphaned.length ? `, orphaned ${rescan.orphaned.length}` : '')}
           </span>

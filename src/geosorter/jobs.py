@@ -998,7 +998,7 @@ class JobManager:
 
         state.checked = report.checked
         state.ok = report.ok
-        state.broken = len(report.items)
+        state.broken = sum(item.status != "unverified" for item in report.items)
         state.untrunc_available = report.untrunc_available
         state.items = [
             {

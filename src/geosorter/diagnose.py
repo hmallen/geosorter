@@ -140,7 +140,11 @@ def diagnose_inbox(
                 if progress is not None:
                     progress(primary.name)
 
-                if move_engine.is_already_moved(index, primary):
+                saved = organize._saved_capture(index, primary) if hash_check else None
+                if saved:
+                    disp = WOULD_QUARANTINE if saved.status == "quarantined" else WOULD_ORGANIZE
+                    reason, detail = "resuming an interrupted capture", saved.place
+                elif hash_check and move_engine.is_already_moved(index, primary):
                     disp, reason, detail = (
                         ALREADY_MOVED,
                         "already filed by a prior run (source_deleted)",

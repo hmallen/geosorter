@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -86,7 +87,6 @@ def test_bootstrap_no_download_without_from_errors(tmp_path):
 
 
 def _write_cfg_organize(tmp_path: Path) -> tuple[Path, Path, Path]:
-    import shutil
 
     from geosorter import geonames_loader
 
@@ -556,18 +556,19 @@ def test_serve_binds_loopback_by_default(tmp_path, monkeypatch):
     monkeypatch.setattr("geosorter.cli.api.create_app", lambda c: "APP")
     monkeypatch.setattr(
         "geosorter.cli.uvicorn.run",
-        lambda app, host, port: captured.update(app=app, host=host, port=port),
+        lambda app, **kwargs: captured.update(app=app, **kwargs),
     )
     result = CliRunner().invoke(cli, ["serve", "--config", str(cfg)])
     assert result.exit_code == 0, result.output
-    assert captured == {"app": "APP", "host": "127.0.0.1", "port": 8000}
+    loop = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
+    assert captured == {"app": "APP", "host": "127.0.0.1", "port": 8000, "loop": loop}
     assert "WARNING" not in result.output
 
 
 def test_serve_explicit_host_warns(tmp_path, monkeypatch):
     cfg = _write_cfg(tmp_path)
     monkeypatch.setattr("geosorter.cli.api.create_app", lambda c: "APP")
-    monkeypatch.setattr("geosorter.cli.uvicorn.run", lambda app, host, port: None)
+    monkeypatch.setattr("geosorter.cli.uvicorn.run", lambda app, **kwargs: None)
     result = CliRunner().invoke(
         cli, ["serve", "--host", "0.0.0.0", "--config", str(cfg)]
     )

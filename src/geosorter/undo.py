@@ -15,20 +15,20 @@ source already restored with the expected hash?) and resumes from there. A sourc
 path that has since been re-occupied by *different* content is never clobbered --
 it is skipped and recorded in :attr:`UndoReport.conflicts`.
 
-Row cleanup keys on each physical file's ``moves`` row; deleting a primary's
-``files`` row cascades its ``file_companions`` (FK ``ON DELETE CASCADE``, with
-``foreign_keys=ON``). The per-batch ``codec_stats`` tally is dropped once no
-``moves`` or ``files`` rows remain for the batch.
+An accepted repair changes the verified destination hash. Undo returns those
+accepted bytes to the inbox and leaves the separate original backup intact.
+The recovery records for a capture are retired together, only when all its
+files are safely restored.
 """
 
 from __future__ import annotations
 
-import os
 import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, move_engine, pathing
+from . import db, file_ops, library_guard, move_engine, pathing, repair_log
 
 
 @dataclass
@@ -37,9 +37,11 @@ class UndoReport:
 
     batch_id: str | None = None
     restored: int = 0
-    conflicts: list[str] = field(default_factory=list)  # inbox paths occupied by different content
-    failures: list[str] = field(default_factory=list)   # reverse-copy verify failures (row kept)
-    missing: int = 0                                     # library copy gone, cannot reverse
+    conflicts: list[str] = field(
+        default_factory=list
+    )  # either copy is different from the verified file
+    failures: list[str] = field(default_factory=list)  # reverse-copy verify failures (row kept)
+    missing: int = 0  # library copy gone, cannot reverse
     cancelled: bool = False
     nothing_to_undo: bool = False
 
@@ -49,9 +51,9 @@ _strip = pathing.strip_long_prefix
 
 
 def latest_batch_id(index) -> str | None:
-    """The most recently inserted ``moves`` batch id, or ``None`` if the log is empty."""
+    """The most recent reversible batch. Superseded uploads are audit records only."""
     row = index.execute(
-        "SELECT batch_id FROM moves WHERE batch_id IS NOT NULL ORDER BY id DESC LIMIT 1"
+        "SELECT batch_id FROM moves WHERE status<>'aborted' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     return row[0] if row else None
 
@@ -61,38 +63,53 @@ def run_undo(cfg, *, batch_id=None, progress=None, cancel=None) -> UndoReport:
 
     Targets the most recent batch when ``batch_id`` is ``None``. ``progress`` is a
     one-arg callback invoked per file (mirrors :func:`geosorter.organize.run_organize`).
-    ``cancel`` is a no-arg predicate polled **between** files; when it returns True
+    ``cancel`` is a no-arg predicate polled **between** captures; when it returns True
     the run stops with ``report.cancelled`` set, leaving the remaining rows in place
     so a later run resumes cleanly.
     """
     index = db.connect(cfg.index_db_path)
     db.init_index_schema(index)
     try:
+        library_guard.check_bound(index, cfg.library_root)
+        repair_log.reconcile(index, cfg.library_root)
         target = batch_id or latest_batch_id(index)
         report = UndoReport(batch_id=target)
         if target is None:
             report.nothing_to_undo = True
             return report
 
-        # Primary moves rows are inserted before their companions (forward Phase A
-        # order), so id order processes a primary before its companions.
+        # Use linked destinations to keep a primary and its companions together.
+        # Standalone moves (e.g. catalog backups) each form their own group.
         rows = index.execute(
-            "SELECT id, file_id, source_path, dest_path, source_sha256, status "
-            "FROM moves WHERE batch_id=? ORDER BY id",
+            "SELECT m.id, m.file_id, m.source_path, m.dest_path, m.source_sha256, "
+            "m.status, m.dest_sha256, m.partial_path, c.primary_file_id "
+            "FROM moves m LEFT JOIN file_companions c ON c.dest_path=m.dest_path "
+            "WHERE m.batch_id=? AND m.status<>'aborted' ORDER BY m.id",
             (target,),
         ).fetchall()
-
+        if not rows:
+            report.nothing_to_undo = True
+            return report
+        groups = {}
         for row in rows:
+            groups.setdefault(row[1] or row[8] or -row[0], []).append(row)
+
+        for group in groups.values():
             if cancel is not None and cancel():
                 report.cancelled = True
                 break
-            _reverse_one(index, row, report, progress)
+            try:
+                _reverse_group(index, group, report, progress, cfg.library_root)
+            except (file_ops.MediaConflict, FileExistsError) as err:
+                report.conflicts.append(str(err))
+            except OSError as err:
+                report.failures.append(str(err))
 
         # Drop the per-batch codec tally once nothing of the batch remains on disk
         # or in the index (a clean, complete undo).
         if not report.cancelled:
             remaining_moves = index.execute(
-                "SELECT 1 FROM moves WHERE batch_id=? LIMIT 1", (target,)
+                "SELECT 1 FROM moves WHERE batch_id=? AND status<>'aborted' LIMIT 1", (target,)
             ).fetchone()
             remaining_files = index.execute(
                 "SELECT 1 FROM files WHERE batch_id=? LIMIT 1", (target,)
@@ -105,86 +122,81 @@ def run_undo(cfg, *, batch_id=None, progress=None, cancel=None) -> UndoReport:
         index.close()
 
 
-def _reverse_one(index, row, report: UndoReport, progress) -> None:
-    """Restore one moved file to its inbox source and drop its index rows."""
-    move_id, file_id, source_path, dest_path, source_sha256, status = row
-    src = Path(source_path)
-    dest = Path(_strip(dest_path))
+def _reverse_group(index, rows, report: UndoReport, progress, root) -> None:
+    """Restore all inbox copies before removing any library copy or log row."""
+    fid = rows[0][1] or rows[0][8]
+    if fid is not None:
+        if index.execute("SELECT 1 FROM repair_pending WHERE file_id=?", (fid,)).fetchone():
+            report.failures.append("Finish the interrupted repair before undoing this capture.")
+            return
+        expected = index.execute(
+            "SELECT dest_path FROM files WHERE id=? UNION ALL "
+            "SELECT dest_path FROM file_companions WHERE primary_file_id=?",
+            (fid, fid),
+        ).fetchall()
+        if sorted(path for (path,) in expected) != sorted(row[3] for row in rows):
+            report.failures.append(
+                f"Capture {fid} has incomplete move records. Check verify-library."
+            )
+            return
+    removals = []
+    to_restore = []
+    restored = 0
+    for row in rows:
+        _, _, source_path, dest_path, source_sha, status, dest_sha, partial, _ = row
+        src, dest = Path(source_path), Path(_strip(dest_path))
+        if progress is not None:
+            progress(f"  {dest.name}")
 
-    if progress is not None:
-        progress(f"  {dest.name}")
-
-    # Rows that never reached a verified move (failed/aborted/pending): there is no
-    # trustworthy library copy to restore. Clear any leftover staging file + the row.
-    if status not in ("source_deleted", "copy_verified"):
-        _cleanup(str(dest) + ".partial")
-        _drop_rows(index, move_id, file_id)
-        return
-
-    # Both 'source_deleted' (source already deleted) and 'copy_verified' (source never
-    # deleted -- an aborted forward group) reverse through the same disk-state logic:
-    # the bytes actually present on disk, not the logged status, decide what to do, so a
-    # crash mid-undo *or* mid-organize recovers identically and the only verified library
-    # copy is never deleted before its source is safely in place.
-    if not dest.exists():
-        # Library copy already gone: fully restored already (resume), lost externally,
-        # or the inbox path is now occupied by different content we must not touch.
-        if not src.exists():
-            report.missing += 1
-        elif move_engine.sha256_file(src) == source_sha256:
-            _drop_rows(index, move_id, file_id)  # resume: the row was the only leftover
-            report.restored += 1
-        else:
+        verified = status in ("source_deleted", "copy_verified")
+        digest = (dest_sha or source_sha) if verified else source_sha
+        has_src = file_ops.lookup(src) is not None
+        has_dest = file_ops.lookup(dest) is not None
+        if has_src and file_ops.stable_hash(src) != digest:
             report.conflicts.append(str(src))
-        return
-
-    if src.exists():
-        # Inbox path occupied. Our own already-restored file (crash between the
-        # os.replace and the dest delete)? Then finish the cleanup. Otherwise it is
-        # different content the user dropped -- never clobber it.
-        if move_engine.sha256_file(src) == source_sha256:
-            os.remove(dest)
-            _drop_rows(index, move_id, file_id)
-            report.restored += 1
+            return
+        if not verified:
+            move_engine.discard_staging(dest_path, partial)
+            # A failed publish never owned an occupied destination. A pending
+            # rename may have succeeded immediately before a crash, however.
+            if has_src:
+                continue
+            if status != "pending":
+                report.missing += 1
+                return
+        if not has_dest:
+            if not has_src:
+                report.missing += 1
+                return
         else:
-            report.conflicts.append(str(src))
-        return
+            if file_ops.stable_hash(dest) != digest:
+                report.conflicts.append(str(dest))
+                return
+            if not has_src:
+                to_restore.append((dest, src, digest))
+            removals.append((dest, src, digest))
+        restored += 1
 
-    # Reverse move: copy library -> source.partial, verify by hash, atomically replace
-    # into the inbox, then delete the library copy. Same discipline as the forward move.
-    partial = str(src) + ".partial"
-    try:
-        os.makedirs(os.path.dirname(str(src)), exist_ok=True)
-        shutil.copyfile(str(dest), partial)
-        restored_sha = move_engine.sha256_file(partial)
-    except OSError as err:
-        _cleanup(partial)
-        report.failures.append(f"{source_path}: {err}")
-        return
-    if restored_sha != source_sha256:
-        _cleanup(partial)
-        report.failures.append(f"{source_path}: verify mismatch")
-        return
-    os.replace(partial, str(src))
-    os.remove(dest)
-    _drop_rows(index, move_id, file_id)
-    report.restored += 1
+    # Preflight every member before creating inbox files. An edited sidecar
+    # must not leave a restored primary waiting to be imported a second time.
+    library_guard.check_bound(index, root)
+    for dest, src, digest in to_restore:
+        with file_ops.staging_file(src) as stage:
+            shutil.copyfile(dest, stage)
+            if move_engine.sha256_file(stage) != digest:
+                report.failures.append(f"{src}: verify mismatch")
+                return
+            file_ops.publish_new(stage, src)
 
-
-def _drop_rows(index, move_id, file_id) -> None:
-    """Delete a reversed file's ``moves`` row (and, if primary, its ``files`` row).
-
-    Deleting the ``files`` row cascades ``file_companions``. Committed immediately so
-    a crash leaves a consistent prefix of already-undone files.
-    """
-    index.execute("DELETE FROM moves WHERE id=?", (move_id,))
-    if file_id is not None:
-        index.execute("DELETE FROM files WHERE id=?", (file_id,))
-    index.commit()
-
-
-def _cleanup(path: str) -> None:
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+    # Until cleanup commits, undo can resume from verified disk state even if it
+    # was interrupted between two deletions or while restoring the inbox.
+    with ExitStack() as stack:
+        guards = [stack.enter_context(file_ops.prepare_removal(*pair)) for pair in removals]
+        for remove, pair in zip(guards, removals):
+            remove(*pair)
+    with index:
+        index.executemany("DELETE FROM moves WHERE id=?", ((r[0],) for r in rows))
+        index.executemany(
+            "DELETE FROM files WHERE id=?", ((r[1],) for r in rows if r[1] is not None)
+        )
+    report.restored += restored

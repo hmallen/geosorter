@@ -113,6 +113,7 @@ def run(config_path=None, *, settings=False, state_dir=None, no_browser=False):
     from tkinter import filedialog, messagebox
     import pystray
     from PIL import Image, ImageDraw
+    from .api import HTTP_LOOP
     from .desktop import DesktopController, create_desktop_app
 
     root = tk.Tk()
@@ -191,7 +192,9 @@ def run(config_path=None, *, settings=False, state_dir=None, no_browser=False):
         controller = DesktopController(config_path, state_dir=state, choose_path=choose,
                                        on_quit=stop_server, on_activate=open_browser)
         app = create_desktop_app(controller, origin=origin)
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
+        server = uvicorn.Server(uvicorn.Config(
+            app, host="127.0.0.1", port=port, loop=HTTP_LOOP, log_config=None, access_log=False,
+        ))
         server_thread = threading.Thread(target=lambda: server.run(sockets=[sock]), daemon=False)
         server_thread.start()
         save_json(record, {"port": port, "token": controller.secret, "pid": os.getpid()})

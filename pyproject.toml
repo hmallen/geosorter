@@ -1,6 +1,6 @@
 [project]
 name = "geosorter"
-version = "0.2.2"
+version = "0.2.3"
 description = "Organize DJI drone media by location and date with an interactive map."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -14,7 +14,7 @@ dependencies = [
     "timezonefinder>=6.5",
     "tzdata",
     "fastapi>=0.110",
-    "uvicorn[standard]>=0.29",
+    "uvicorn[standard]>=0.36",
     "pillow>=10.0",
     "tomlkit>=0.13",
     "pystray>=0.19.5; sys_platform == 'win32'",

@@ -112,7 +112,8 @@ def test_organize_photo_end_to_end(tmp_path):
     assert frow[1] == "organized"
     assert frow[2] == "2024-07-04"
     assert "Boulder, Colorado, United States" in frow[0]
-    assert frow[0].endswith(r"2024-07-04\2024-07-04_09-15-00_DJI_0001.JPG")
+    assert Path(frow[0]).parts[-2:] == ("2024-07-04", "2024-07-04_09-15-00_DJI_0001.JPG")
+    assert os.path.isabs(frow[0])
     assert os.path.exists(organize._strip(frow[0]))
     assert mrow[0] == "source_deleted"
 
@@ -668,21 +669,23 @@ def test_freespace_abort_before_share_fills(tmp_path, monkeypatch):
 
 
 def test_sweeps_stale_partials_on_resume(tmp_path):
-    # A crashed prior run can leave a `<dest>.partial` whose moves row is still
+    # A crashed prior run can leave a recorded temporary sibling whose moves row is still
     # 'pending'. A fresh run sweeps those orphaned partials at start (reclaiming the
     # share) without walking the whole library.
     cfg, inbox, library = _setup(tmp_path)
     _add(inbox, "DJI_0001.JPG", b"capture")
     stale_dir = library / "Place" / "2024-07-04"
     stale_dir.mkdir(parents=True)
-    partial = stale_dir / "old.JPG.partial"
+    unrelated = stale_dir / "old.JPG.partial"
+    unrelated.write_bytes(b"unrelated")
+    partial = stale_dir / ".geosorter-crash.partial"
     partial.write_bytes(b"stale-garbage")
     conn = db.connect(cfg.index_db_path)
     db.init_index_schema(conn)
     conn.execute(
-        "INSERT INTO moves(batch_id, source_path, dest_path, source_sha256, status) "
-        "VALUES ('oldbatch', '/gone/old.JPG', ?, 'deadbeef', 'pending')",
-        (str(stale_dir / "old.JPG"),),
+        "INSERT INTO moves(batch_id, source_path, dest_path, source_sha256, status, partial_path) "
+        "VALUES ('oldbatch', '/gone/old.JPG', ?, 'deadbeef', 'pending', ?)",
+        (str(stale_dir / "old.JPG"), str(partial)),
     )
     conn.commit()
     conn.close()
@@ -692,6 +695,7 @@ def test_sweeps_stale_partials_on_resume(tmp_path):
         cfg, assume_yes=True, extractor_factory=_factory({"DJI_0001.JPG": _md()})
     )
     assert not partial.exists()  # swept on resume
+    assert unrelated.read_bytes() == b"unrelated"
 
 
 def test_extract_chunk_restart_resumes(tmp_path):
@@ -803,10 +807,10 @@ def test_partial_delete_recovers(tmp_path, monkeypatch):
 
     real_delete = move_engine.commit_delete
 
-    def _crash_before_primary(conn, sp, sha):
+    def _crash_before_primary(conn, sp, sha, **kwargs):
         if str(sp).endswith(".MP4"):  # primary is deleted last → crash just before it
             raise RuntimeError("simulated crash before primary delete")
-        real_delete(conn, sp, sha)  # companion deletes normally
+        real_delete(conn, sp, sha, **kwargs)  # companion deletes normally
 
     monkeypatch.setattr(organize.move_engine, "commit_delete", _crash_before_primary)
     with pytest.raises(RuntimeError):

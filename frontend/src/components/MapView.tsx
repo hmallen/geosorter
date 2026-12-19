@@ -196,13 +196,19 @@ export default function MapView({
         })
       }
       onLoad={(e: MapEvent) => {
-        onAvailabilityChange?.(true)
+        onAvailabilityChange?.(navigator.onLine)
         const map = e.target
         mapRef.current = map
         setMapObj(map) // arms the moveend-listener effect above
         syncBounds(map)
       }}
-      onError={() => onAvailabilityChange?.(false)}
+      onError={(event) => {
+        // A single missing tile or glyph on a working map should not expand
+        // the list to the entire library. A failed style or WebGL startup should.
+        if (!navigator.onLine || !mapRef.current || !event.target?.isStyleLoaded()) {
+          onAvailabilityChange?.(false)
+        }
+      }}
       onClick={(e: MapLayerMouseEvent) => onMapClick?.(e.lngLat.lng, e.lngLat.lat)}
       cursor={onMapClick ? 'crosshair' : undefined}
       mapStyle={satellite ? SATELLITE_STYLE : VECTOR_STYLE}

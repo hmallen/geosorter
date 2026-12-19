@@ -138,7 +138,7 @@ def test_v6_migration_is_lossless_and_idempotent(tmp_path):
         conn.execute("INSERT INTO video_markers(sha256,time_s,note) VALUES ('keep',1.25,'note')")
         conn.commit()
         db.init_index_schema(conn)
-        assert conn.execute('SELECT version FROM schema_version').fetchone()[0] == 7
+        assert conn.execute('SELECT version FROM schema_version').fetchone()[0] == db.SCHEMA_VERSION
         assert conn.execute('SELECT COUNT(*) FROM schema_version').fetchone()[0] == 1
         assert conn.execute('SELECT sha256 FROM favorites').fetchone()[0] == 'keep'
         assert tuple(conn.execute('SELECT time_s,note FROM video_markers').fetchone()) == (1.25, 'note')

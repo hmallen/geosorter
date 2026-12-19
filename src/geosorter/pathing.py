@@ -11,12 +11,13 @@ strips characters illegal on Windows, NFC-normalizes, removes trailing dots and
 spaces, replaces reserved device names (``CON``/``PRN``/``AUX``/``NUL``/
 ``COM1``-``COM9``/``LPT1``-``LPT9``), and truncates to a length cap. The place
 folder is sourced from GeoNames ``ascii_name`` with the ``geonameid`` as the
-fallback when the name sanitizes to nothing. Absolute paths get the ``\\?\``
+fallback when the name sanitizes to nothing. Windows paths get the ``\\?\``
 long-path prefix so a deep ``library_root`` survives the legacy 260-char limit.
 """
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import unicodedata
@@ -125,15 +126,18 @@ def library_rel_key(library_root: str | Path, dest_path: str | Path) -> str:
     same-basename files in different folders never share a cache key.
     """
     dest = _strip_long_prefix(str(dest_path))
+    root = _strip_long_prefix(str(library_root))
+    # Stored Windows paths can also be inspected from a POSIX checkout.
+    paths = ntpath if ntpath.splitdrive(root)[0] else os.path
     try:
-        rel = os.path.relpath(dest, str(library_root))
+        rel = paths.relpath(dest, root)
     except ValueError:  # different drive — os.path.relpath cannot relativize
         rel = os.pardir
-    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+    if rel == os.pardir or rel.startswith(os.pardir + paths.sep):
         # Not under library_root: mirror the full path (drop the drive colon + seps),
         # never a bare filename — that would collide same-basename files.
         return re.sub(r"[\\/]+", "/", dest.replace(":", "")).strip("/")
-    return Path(rel).as_posix()
+    return rel.replace(paths.sep, "/")
 
 
 def compute_dest_path(
@@ -143,7 +147,7 @@ def compute_dest_path(
     dji_orig: str,
     ext: str,
 ) -> str:
-    r"""Compute the absolute, ``\\?\``-prefixed destination path for one capture.
+    """Compute the absolute destination path, with a long-path prefix on Windows.
 
     ``ext`` includes its leading dot (e.g. ``".JPG"``). Raises :class:`ValueError`
     if ``local`` lacks a resolved date/time (such files quarantine upstream).
@@ -153,5 +157,7 @@ def compute_dest_path(
 
     place_folder = _place_folder(geocode)
     filename = f"{local.local_date}_{local.local_time_hms}_{dji_orig}{ext}"
-    joined = os.path.join(str(library_root), place_folder, local.local_date, filename)
-    return add_long_prefix(os.path.abspath(joined))
+    parts = str(library_root), place_folder, local.local_date, filename
+    if os.name == "nt" or ntpath.splitdrive(str(library_root))[0]:
+        return add_long_prefix(ntpath.abspath(ntpath.join(*parts)))
+    return os.path.abspath(os.path.join(*parts))

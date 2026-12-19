@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.2"
+  #define AppVersion "0.2.3"
 #endif
 #ifndef BundleDir
   #define BundleDir "..\output\release-build\dist\GeoSorter"
@@ -81,4 +81,21 @@ begin
   Result := not ApplicationRunning;
   if not Result then
     MsgBox('Close GeoSorter using Settings & Help or its tray icon before uninstalling. Your library and settings will be kept.', mbInformation, MB_OK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  LegacyPlayer: String;
+begin
+  { Only retire the exact ffplay shipped in 0.2.2, after the new files
+    have been installed. Never remove a different user-supplied player. }
+  if CurStep <> ssPostInstall then Exit;
+  LegacyPlayer := ExpandConstant('{app}\_internal\tools\ffmpeg\bin\ffplay.exe');
+  if FileExists(LegacyPlayer) then
+  begin
+    if CompareText(GetSHA256OfFile(LegacyPlayer),
+      '39a9ba4f207fe9eecfb094e632998c29e1da88a5d5d23d0b8b71a357a7c47eb5') = 0 then
+      if not DeleteFile(LegacyPlayer) then
+        Log('Old ffplay still present. Check for a running player before retrying.');
+  end;
 end;

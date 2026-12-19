@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import MapView from './components/MapView'
 import FileListPanel from './components/FileListPanel'
 import Lightbox from './components/Lightbox'
@@ -37,7 +37,7 @@ import { useDuplicates } from './useDuplicates'
 import { useStitch } from './useStitch'
 import { useStitchAll } from './useStitchAll'
 import { useAuthContext } from './useAuth'
-import { featuresInBounds } from './viewport'
+import { featuresInBounds, panelFilesForMap } from './viewport'
 import type { BBox } from './clusters'
 import type { LibraryFeature, QuarantineItem, ViewerSelection } from './types'
 import './App.css'
@@ -99,7 +99,22 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
   // Current map viewport bounds, lifted from MapView (null until the map's first
   // onLoad). The side panel always lists the captures inside these bounds.
   const [bounds, setBounds] = useState<BBox | null>(null)
-  const [mapAvailable, setMapAvailable] = useState(true)
+  const [mapAvailable, setMapAvailable] = useState(navigator.onLine)
+  const [mapAttempt, setMapAttempt] = useState(0)
+  const retryMap = useCallback(() => {
+    // Ignore stale bounds until the new map reports a settled viewport.
+    setBounds(null)
+    setMapAttempt((attempt) => attempt + 1)
+  }, [])
+  useEffect(() => {
+    const offline = () => setMapAvailable(false)
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', retryMap)
+    return () => {
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', retryMap)
+    }
+  }, [retryMap])
   // The lightbox snapshots the file list it was opened against, so panning the map
   // (which live-updates panelFiles) can't shift its index onto a different file or
   // out of range while it is open.
@@ -325,8 +340,8 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
   // so an unrelated re-render keeps a stable `files` identity for the virtualized
   // grid, and so a pan that doesn't move the settled bounds doesn't re-filter.
   const panelFiles = useMemo(
-    () => (onDesktopSettings && (!bounds || !mapAvailable) ? visible : bounds ? featuresInBounds(visible, bounds) : []),
-    [visible, bounds, mapAvailable, onDesktopSettings],
+    () => panelFilesForMap(visible, bounds, mapAvailable),
+    [visible, bounds, mapAvailable],
   )
 
   // Clicking a video marker opens its complete inferred flight, including members
@@ -498,9 +513,9 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
         onToggleFavorites={() => setFavoritesOnly((v) => !v)}
         favoritesOn={favoritesOnly}
       />
-      {onDesktopSettings && !mapAvailable && <div className="desktop-map-note" role="status">The map background is unavailable. You can still browse your media in the file list.</div>}
       <MapView
-        onAvailabilityChange={onDesktopSettings ? setMapAvailable : undefined}
+        key={mapAttempt}
+        onAvailabilityChange={setMapAvailable}
         features={visible}
         onMarkerClick={placing ? undefined : openInLightbox}
         onMapClick={onMapClick}
@@ -508,7 +523,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
         flyTo={flyTo ?? undefined}
         tracks={track?.tracks}
         activeTrackId={activeVideoTrack?.fileId ?? null}
-        initialView={initialUrl.view}
+        initialView={mapView ?? initialUrl.view}
         onViewChange={setMapView}
         activeTrackPosition={activeTrackPosition}
         activeTrackTime={track?.currentTime ?? null}
@@ -746,6 +761,7 @@ export default function App({ onDesktopSettings, reviewInbox = false }: { onDesk
       )}
       <FileListPanel
         files={panelFiles}
+        onRetryMap={mapAvailable ? undefined : retryMap}
         flightCatalog={flightCatalog}
         onOpen={setLightbox}
         activeFlight={

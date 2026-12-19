@@ -1,10 +1,22 @@
 {
   "artifacts": [
     {
-      "name": "ffmpeg", "version": "9.0.1", "file": "ffmpeg-9.0.1-essentials_build.zip",
-      "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip",
-      "sha256": "fec81ae03971d9dd4be3ebe02e263bd2ec1d789483f931bdba5f5715e65da2e9",
-      "license": "GPL-3.0-or-later", "source": "https://github.com/FFmpeg/FFmpeg/tree/bf1b838f2a"
+      "name": "ffmpeg", "version": "9.0.1", "file": "GeoSorter-FFmpeg-9.0.1-windows-x64.zip",
+      "builder": "packaging/ffmpeg/build.py",
+      "sha256": "27dd5f33c3081bb65bba5aa5dc730dfec88e156d07bcf6e128777530358cad1a",
+      "license": "GPL-3.0-or-later", "source": "GeoSorter-FFmpeg-9.0.1-source.zip",
+      "executables": {
+        "ffmpeg": "a8ff00379fc346ab956099480f87e1e27c81dd9278c78484ae0d2809e57d1b96",
+        "ffprobe": "96981836f768e4bc2b0015f5d96123168edc19cb2b65fa34ff8db58bd46cefa6"
+      }
+    },
+    {
+      "name": "ffmpeg-source", "version": "9.0.1",
+      "file": "GeoSorter-FFmpeg-9.0.1-source.zip",
+      "builder": "packaging/ffmpeg/build.py",
+      "sha256": "f6f53152f07dd922892dcf8a090d4140b6c3cbd3201b1a9995c98a70f19fa0ef",
+      "revision": "bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa",
+      "scope": "FFmpeg, x264, zlib, nv-codec-headers, notices, build scripts and configuration. No patches."
     },
     {
       "name": "exiftool", "version": "13.59", "file": "exiftool-13.59_64.zip",

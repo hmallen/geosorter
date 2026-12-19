@@ -1,5 +1,13 @@
 Windows preview candidate for GeoSorter first-run setup.
 
+- Version 0.2.3 protects uploads, retries and undo from changed files and occupied
+  paths. Interrupted groups keep their original metadata and sidecars. Rescan
+  checks the library identity, accepted repairs retain the original backup, and
+  the file list remains available when the map cannot load.
+- Repair hides Delete when a missing tool or an I/O problem prevents a reliable
+  diagnosis. Windows can also quit after the browser cancels video requests.
+- This version upgrades the catalog to schema 8. Keep the pre-upgrade backup
+  when switching between versions.
 - Version 0.2.2 shows when detailed places are installed and prevents repeat
   downloads. Existing detailed-place databases are recognized without downloading
   again, including after restarting GeoSorter or installing another optional tool.
@@ -12,8 +20,16 @@ Windows preview candidate for GeoSorter first-run setup.
   connection checks, diagnostics, and a link to releases.
 - Closing the browser leaves GeoSorter running. Use Quit GeoSorter or the tray icon.
 - Upgrading and uninstalling keep your catalog, annotations, settings, and media.
-- The ZIP uses per-user application data; it is not a self-contained portable library.
+- The ZIP uses the same per-user application data as the installer.
 
-This candidate is unsigned. Clean-machine acceptance and the complete corresponding
-source review for bundled GPL components must be recorded before sharing the build.
-See docs/windows-preview-release.md for the acceptance record and distribution gate.
+### FFmpeg source and notices
+
+This preview includes FFmpeg and FFprobe 9.0.1-geosorter under GPL version 3
+or later. The matching **GeoSorter-FFmpeg-9.0.1-source.zip** is in the assets
+of this release, next to the installer and application ZIP. It contains the
+source archives, build scripts, configuration and license notices. Verify it
+with the included SHA256SUMS.txt. For ExifTool use Image-ExifTool-13.59.tar.gz.
+Extract the application ZIP into a fresh folder when upgrading.
+
+This candidate requires clean-machine acceptance and review of its
+exact files before sharing. See docs/windows-preview-release.md.

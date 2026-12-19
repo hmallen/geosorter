@@ -708,6 +708,35 @@
   color: var(--text);
 }
 
+.map-unavailable {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.map-unavailable button {
+  flex-shrink: 0;
+  padding: 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.map-unavailable button:hover,
+.map-unavailable button:focus-visible {
+  border-color: currentColor;
+}
+
 /* Empty state when the viewport contains no captures (viewport-filtered panel). */
 .panel-empty {
   padding: 24px 12px;

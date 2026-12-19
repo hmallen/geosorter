@@ -1,28 +1,128 @@
 name: Windows preview candidate
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
+    inputs:
+      sign:
+        description: Sign and encrypt the tested 0.2.3 candidate for internal QA
+        required: false
+        type: boolean
+        default: false
+      media_run_id:
+        description: Optional prior run with the reviewed FFmpeg pair (both hashes must match)
+        type: string
+        required: false
   pull_request:
-    paths: ['src/**', 'frontend/**', 'tests/**', 'packaging/**', 'pyproject.toml', 'uv.lock', '.github/workflows/windows-preview.yml']
+    paths: ['src/**', 'frontend/**', 'tests/**', 'packaging/**', 'pyproject.toml', 'uv.lock', '.github/workflows/windows-*.yml', '.github/windows-candidates/**']
 permissions:
   contents: read
 jobs:
+  media:
+    if: ${{ github.ref_type != 'tag' && !inputs.media_run_id }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build FFmpeg and FFprobe from reviewed sources
+        run: python3 packaging/ffmpeg/build.py
+      - name: Rebuild from only the source package and compare both archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd output/release-build/ffmpeg
+          unzip -q GeoSorter-FFmpeg-*-source.zip -d "$RUNNER_TEMP/rebuild"
+          python3 "$RUNNER_TEMP/rebuild/build-scripts/build.py" --output "$RUNNER_TEMP/rebuilt"
+          (cd "$RUNNER_TEMP/rebuilt" && sha256sum -c "$GITHUB_WORKSPACE/output/release-build/ffmpeg/SHA256SUMS.txt")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: GeoSorter-media-and-source
+          path: output/release-build/ffmpeg/*.zip
+          if-no-files-found: error
   build:
     runs-on: windows-2025
+    needs: media
+    if: >-
+      !cancelled() && github.ref_type != 'tag' &&
+      (needs.media.result == 'success' || (needs.media.result == 'skipped' && inputs.media_run_id != ''))
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GeoSorter-media-and-source
+          path: ${{ runner.temp }}/media
+          run-id: ${{ inputs.media_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Accept only the two pinned media archives
+        shell: pwsh
+        run: |
+          $dest = New-Item -ItemType Directory -Path output/release-build/ffmpeg -Force
+          $pins = (Get-Content -Raw packaging/dependencies.json | ConvertFrom-Json).artifacts
+          foreach ($pin in ($pins | Where-Object name -in 'ffmpeg','ffmpeg-source')) {
+            $path = Join-Path "$env:RUNNER_TEMP/media" $pin.file
+            if ((Get-FileHash -LiteralPath $path).Hash -ne $pin.sha256) { throw 'Media archive mismatch' }
+            Copy-Item -LiteralPath $path -Destination $dest.FullName
+          }
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: true
           python-version: '3.13'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: uv sync --frozen --group release
-      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend ci --ignore-scripts
+      - name: Stage the pinned ExifTool archives for Windows CI
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import io
+          import json
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from zipfile import ZipFile
+
+          # Keep the release manifest untouched; seed only these exact historical pins.
+          sources = {
+              "exiftool-13.59_64.zip": (
+                  "https://community.chocolatey.org/api/v2/package/exiftool/13.59.0",
+                  "tools/exiftool-13.59_64.zip",
+              ),
+              "Image-ExifTool-13.59.tar.gz": (
+                  "https://distfiles.macports.org/perl5/Image-ExifTool-13.59.tar.gz", None,
+              ),
+          }
+          pins = json.loads(Path("packaging/dependencies.json").read_text(encoding="utf-8"))["artifacts"]
+          for pin in pins:
+              if pin["name"] not in {"exiftool", "exiftool-source"} or pin["file"] not in sources:
+                  continue
+              target = Path("output/release-build/downloads") / pin["file"]
+              if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == pin["sha256"]:
+                  continue
+              url, member = sources[pin["file"]]
+              request = Request(url, headers={"User-Agent": "GeoSorter-CI"})
+              with urlopen(request, timeout=60) as response:
+                  archive = response.read()
+              if member:
+                  # Read the upstream ZIP without installing or running the package.
+                  with ZipFile(io.BytesIO(archive)) as package:
+                      archive = package.read(member)
+              if hashlib.sha256(archive).hexdigest() != pin["sha256"]:
+                  raise SystemExit(f"Pinned SHA-256 mismatch: {pin['file']}; refusing to build.")
+              target.parent.mkdir(parents=True, exist_ok=True)
+              staged = target.with_suffix(target.suffix + ".partial")
+              staged.write_bytes(archive)
+              staged.replace(target)
+              print(f"Verified and staged {target.name}")
+          '@ | uv run --frozen python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare pinned media tools for tests
         shell: pwsh
         run: |
@@ -36,25 +136,93 @@ jobs:
       - run: npm --prefix frontend run test
       - run: npm --prefix frontend run lint
       - run: uv run --group release python packaging/build_release.py
-      - uses: actions/upload-artifact@v4
+      - name: Verify unsigned build assets and smoke checks
+        run: uv run --frozen python packaging/release_evidence.py output/releases --candidate-only --commit "${{ github.sha }}"
+      - name: Get v0.2.2 to create a disposable upgrade fixture
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: GeoSorter-windows-preview-candidate
+          ref: a081c930a16f0898f5b357d5c86658baefe3077b
+          path: output/release-build/previous
+          sparse-checkout: src/geosorter
+          persist-credentials: false
+      - name: Exercise packaged desktop upgrade, playback, reopen and undo
+        run: uv run --frozen python packaging/check_windows_bundle.py output/releases --previous output/release-build/previous
+      - name: Assemble the Windows 11 test kit for the same candidate
+        run: uv run --frozen python packaging/make_windows_test_kit.py output/releases --commit "${{ github.sha }}"
+      - name: Check the test kit and packaged media files on the build host
+        shell: pwsh
+        run: |
+          $kits = @(Get-ChildItem output/desktop-qa -Filter '*.zip' -File)
+          if ($kits.Count -ne 1) { throw 'Expected one Windows test kit' }
+          $kit = $kits[0]
+          $digest = (Get-FileHash -LiteralPath $kit.FullName -Algorithm SHA256).Hash
+          $sum = Get-Content -LiteralPath ($kit.FullName + '.sha256')
+          if ($sum -ne "$digest  $($kit.Name)") { throw 'Wrong Windows test kit checksum' }
+          $folder = Join-Path $env:RUNNER_TEMP 'windows-kit'
+          Expand-Archive -LiteralPath $kit.FullName -DestinationPath $folder
+          & "$folder/Test-GeoSorter.ps1" -Phase CheckApp -Case Zip -AppDir "$PWD/output/release-build/dist/GeoSorter"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !inputs.sign }}
+        with:
+          name: GeoSorter-Windows11-QA
+          path: output/desktop-qa/*.zip*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ inputs.sign && 'GeoSorter-unsigned-for-signing' || 'GeoSorter-windows-preview-candidate' }}
+          retention-days: ${{ inputs.sign && 1 || 0 }}
           path: output/releases/*
           if-no-files-found: error
-  draft:
-    if: startsWith(github.ref, 'refs/tags/v')
+  sign:
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && inputs.sign &&
+      github.repository == 'hmallen/geosorter' && github.ref == 'refs/heads/codex/geosorter-0.2.3-fixes'
     needs: build
-    runs-on: ubuntu-latest
+    environment: windows-signing
+    runs-on: windows-2025
+    timeout-minutes: 25
     permissions:
-      contents: write
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: GeoSorter-windows-preview-candidate
-          path: artifacts
-      - name: Create draft candidate release
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: GeoSorter-unsigned-for-signing
+          path: output/release-build/unsigned
+      - name: Sign GeoSorter, rebuild Setup, verify both and encrypt for the maintainer
+        shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" artifacts/* --draft --prerelease --title "GeoSorter $RELEASE_TAG Windows preview candidate" --notes-file packaging/RELEASE_NOTES.md
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          WINDOWS_SIGNING_CERT_SUBJECT: ${{ vars.WINDOWS_SIGNING_CERT_SUBJECT }}
+          WINDOWS_KIT_RECIPIENT: ${{ vars.WINDOWS_KIT_RECIPIENT }}
+        run: |
+          $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($env:WINDOWS_KIT_RECIPIENT))
+          if ($cert.NotAfter -le (Get-Date) -or $cert.HasPrivateKey) { throw 'Check the public transfer certificate' }
+          $pem = Join-Path $env:RUNNER_TEMP 'recipient.pem'
+          $cert.ExportCertificatePem() | Set-Content -LiteralPath $pem -Encoding ascii
+          $openssl = (Get-Item -LiteralPath "$env:ProgramFiles/Git/usr/bin/openssl.exe").FullName
+          python -Es packaging/sign_candidate.py
+          if ($LASTEXITCODE) { throw 'Candidate signing failed' }
+          $zip = Join-Path $env:RUNNER_TEMP 'signed.zip'
+          [IO.Compression.ZipFile]::CreateFromDirectory("$PWD/output/releases", $zip, 'NoCompression', $false)
+          Write-Output ("Signed transfer ZIP SHA256 " + (Get-FileHash -LiteralPath $zip).Hash)
+          & $openssl cms -encrypt -binary -aes-256-gcm -in $zip -outform DER -out "$env:RUNNER_TEMP/GeoSorter-signed.cms" -recip $pem
+          if ($LASTEXITCODE) { throw 'Transfer encryption failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: GeoSorter-signed-encrypted
+          path: ${{ runner.temp }}/GeoSorter-signed.cms
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error

@@ -1,0 +1,41 @@
+{
+  "version": "9.0.1",
+  "inputs": {
+    "ffmpeg": {
+      "project": "FFmpeg",
+      "version": "9.0.1",
+      "license": "GPL-3.0-or-later",
+      "revision": "bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa",
+      "file": "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa.tar.gz",
+      "url": "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa",
+      "sha256": "fb1931fd4eb29297ee1c1017a24f800c4d8fbea35b4f2aaeb28308a48a9149b4"
+    },
+    "libx264": {
+      "project": "VideoLAN x264",
+      "version": "core 165",
+      "license": "GPL-2.0-or-later",
+      "revision": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
+      "file": "x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz",
+      "url": "https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz",
+      "sha256": "cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9"
+    },
+    "zlib": {
+      "project": "zlib",
+      "version": "1.4",
+      "license": "Zlib",
+      "revision": "v1.4",
+      "file": "zlib-1.4.tar.gz",
+      "url": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+      "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+    },
+    "ffnvcodec": {
+      "project": "FFmpeg nv-codec-headers",
+      "version": "13.0.19.0",
+      "license": "MIT",
+      "revision": "e844e5b26f46bb77479f063029595293aa8f812d",
+      "file": "nv-codec-headers-e844e5b26f46bb77479f063029595293aa8f812d.tar.gz",
+      "url": "https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/e844e5b26f46bb77479f063029595293aa8f812d",
+      "sha256": "42d72fbcca46e05a1c05a79f1cda1fedd68ba686b21adf917e05d908153645d9"
+    }
+  }
+}

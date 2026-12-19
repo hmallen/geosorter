@@ -96,4 +96,5 @@ export const STATUS_LABELS: Record<RepairItem['status'], string> = {
   'no-moov': 'truncated recording',
   'decode-error': 'unreadable',
   missing: 'missing on disk',
+  unverified: 'could not verify',
 }

@@ -200,8 +200,8 @@ def test_prescan_flat_only_matches_group_companions(tmp_path):
     assert result.groups[0].primary == mp4
     assert result.groups[0].capture_kind is None
     assert _names(result.groups[0].companions) == {
-        ("DJI_20240825165234_0001_D.SRT", "srt"),
-        ("DJI_20240825165234_0001_D.LRF", "lrf"),
+        (srt.name, "srt"),
+        (lrf.name, "lrf"),
     }
     assert result.unclaimed == []
     assert result.warnings == []

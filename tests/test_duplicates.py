@@ -1,6 +1,5 @@
 """Tests for the pending-duplicate backlog module (record / list / dismiss)."""
 
-import json
 
 from geosorter import db, duplicates
 
