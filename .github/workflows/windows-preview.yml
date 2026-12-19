@@ -78,6 +78,41 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: uv sync --frozen --group release
       - run: npm --prefix frontend ci --ignore-scripts
+      - name: Stage the pinned ExifTool ZIP for Windows CI
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import io
+          import json
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from zipfile import ZipFile
+
+          pin = next(item for item in json.loads(
+              Path("packaging/dependencies.json").read_text(encoding="utf-8")
+          )["artifacts"] if item["name"] == "exiftool")
+          if pin["version"] != "13.59" or pin["file"] != "exiftool-13.59_64.zip":
+              raise SystemExit(0)  # Let the existing downloader handle future pins.
+
+          target = Path("output/release-build/downloads") / pin["file"]
+          if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == pin["sha256"]:
+              raise SystemExit(0)
+
+          # Chocolatey embeds the upstream ZIP. Do not install or run the package.
+          request = Request("https://community.chocolatey.org/api/v2/package/exiftool/13.59.0",
+                            headers={"User-Agent": "GeoSorter-CI"})
+          with urlopen(request, timeout=60) as response, ZipFile(io.BytesIO(response.read())) as package:
+              archive = package.read("tools/exiftool-13.59_64.zip")
+          if hashlib.sha256(archive).hexdigest() != pin["sha256"]:
+              raise SystemExit("Pinned ExifTool SHA-256 mismatch; refusing to build.")
+          target.parent.mkdir(parents=True, exist_ok=True)
+          staged = target.with_suffix(".zip.partial")
+          staged.write_bytes(archive)
+          staged.replace(target)
+          print(f"Verified and staged {target.name}")
+          '@ | uv run --frozen python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare pinned media tools for tests
         shell: pwsh
         run: |
