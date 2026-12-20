@@ -20,6 +20,10 @@ __pycache__/
 # to geosorter.toml and edit; the real file stays local and untracked.
 geosorter.toml
 
+# Local Compose settings and media
+/.env
+/docker-data/
+
 # Local SQLite databases / runtime data
 *.db
 *.db-wal

@@ -1,0 +1,4 @@
+# Change the host paths in Compose. Keep these container paths stable.
+inbox_path = "/inbox"
+library_root = "/library"
+proxy_hwaccel = "none"

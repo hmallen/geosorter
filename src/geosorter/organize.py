@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import sys
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -295,22 +296,34 @@ def _relocate_duplicate(index, group, companions, inbox, matched_dest: str, repo
     report.duplicates_relocated += 1
 
 
-def _same_volume(a: Path, b: Path) -> bool:
-    """True when ``a`` and ``b`` live on the same filesystem volume.
+def _linux_mount_id(path: Path) -> str | None:
+    """Identify the mount containing a directory, including nested bind mounts."""
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY)
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+            for line in info:
+                if line.startswith("mnt_id:"):
+                    return line.partition(":")[2].strip()
+    finally:
+        os.close(fd)
+    return None
 
-    Compares ``os.stat().st_dev`` (on Windows the volume serial), so an inbox and a
-    library that are two folders on one SMB share / one local disk are recognized as
-    same-volume. A move within one volume can be an atomic, server-side no-overwrite
-    rename (zero bytes over the wire) instead of a copy+verify+delete. Mis-detection
-    is always safe: a false negative just keeps the (correct, slower) copy path, and a
-    false positive surfaces as an ``EXDEV`` failure in ``move_engine.rename_in_place``
-    with the source left in place. Both paths must already exist (callers stat the
-    inbox and the just-created library root). Any ``OSError`` -> ``False`` (fall back
-    to copy). ``st_dev == 0`` (unknown) is treated as not-same-volume.
+
+def _same_volume(a: Path, b: Path) -> bool:
+    """True when the inbox and library can use a same-volume rename.
+
+    Linux rejects renames across separate bind mounts even when st_dev matches.
+    If the device or mount is unknown, use the verified copy path, including
+    its free-space check, before recording any moves.
     """
     try:
         dev_a = a.stat().st_dev
-        return dev_a != 0 and dev_a == b.stat().st_dev
+        if not dev_a or dev_a != b.stat().st_dev:
+            return False
+        if sys.platform == "linux":
+            mount = _linux_mount_id(a)
+            return bool(mount) and mount == _linux_mount_id(b)
+        return True
     except OSError:
         return False
 
