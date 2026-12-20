@@ -1,0 +1,25 @@
+services:
+  geosorter:
+    build:
+      context: .
+      args:
+        GEOSORTER_UID: ${GEOSORTER_UID:-1000}
+    init: true
+    stop_grace_period: 1m
+    ports:
+      - "127.0.0.1:${GEOSORTER_PORT:-8000}:8000"
+    volumes:
+      - state:/data
+      - type: bind
+        source: ${GEOSORTER_INBOX:-./docker-data/inbox}
+        target: /inbox
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GEOSORTER_LIBRARY:-./docker-data/library}
+        target: /library
+        bind:
+          create_host_path: false
+
+volumes:
+  state:

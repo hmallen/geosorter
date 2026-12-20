@@ -43,8 +43,8 @@ Preview packages come in two forms:
   files and folders together.
 
 GeoSorter starts its local server and opens your default browser automatically.
-The desktop launcher currently supports Windows only; other systems can use the
-[source installation](#install-from-source) and manual server below.
+The desktop launcher currently supports Windows only. You can also run the web
+server with [Docker Compose](#run-with-docker-compose) or [from source](#install-from-source).
 
 ### First launch
 
@@ -96,6 +96,58 @@ The map uses CARTO Dark Matter by default and Esri World Imagery for satellite
 view. These backgrounds need an internet connection. If the map is unavailable,
 the file list shows all local captures that match your filters. Choose **Retry map**
 to return to the current viewport when the connection is back.
+
+## Run with Docker Compose
+
+Use Docker with Linux containers and Compose v2 or newer. The image builds the
+web interface and includes Python, ExifTool, FFmpeg, ffprobe and Hugin. It uses
+CPU video encoding. The Windows tray, setup wizard and optional untrunc repair
+tool are unavailable in this image.
+
+For a trial, create two folders in the repository root. In PowerShell, run
+`New-Item -ItemType Directory -Force docker-data/inbox,docker-data/library`.
+In a Linux shell, run `mkdir -p docker-data/inbox docker-data/library`.
+
+For a permanent library, choose folders outside the checkout before importing.
+Set their paths in a local `.env` beside [compose.yaml](compose.yaml). This
+example uses Windows paths.
+
+```dotenv
+GEOSORTER_INBOX=D:/Drone/Incoming
+GEOSORTER_LIBRARY=D:/Drone/Organized
+GEOSORTER_PORT=8000
+```
+
+Both host folders must exist and be writable. Keep them separate, with neither
+inside the other. Start with an empty library and copies of your media. Docker
+creates its own catalog and cannot adopt a populated Windows library by mounting
+the folder. On Linux use absolute Linux paths. The container runs as a non-root
+user with ID 1000 by default. If your ID differs, set `GEOSORTER_UID` in `.env`
+to your non-root user ID (`id -u`) before the first build.
+
+From the repository root, run
+
+```sh
+docker compose up --build --wait
+```
+
+The first start downloads and indexes GeoNames. Check progress with
+`docker compose logs -f`. Open [http://127.0.0.1:8000](http://127.0.0.1:8000)
+or use your chosen port. Compose publishes only on localhost. **Process Inbox**
+imports the files you select and removes verified originals from the inbox.
+Startup alone never imports media. To preview an import while the app is idle,
+run `docker compose exec geosorter geosorter organize --dry-run`.
+
+The `state` volume holds the configuration (`/data/geosorter.toml`), catalog,
+place database and local cache. The host folders appear as `/inbox` and
+`/library`. Keep the same library mount and volume together across upgrades.
+Wait for jobs to finish, then use `docker compose down` to stop. Back up the
+volume and media before upgrading. **`docker compose down -v` deletes the
+catalog, annotations and settings.**
+
+To require an [admin login](#admin-password-and-network-access) for changes, run
+`docker compose exec geosorter geosorter set-admin-password` and then
+`docker compose restart`. Media and GPS locations remain readable without a login.
 
 ## Install from source
 
@@ -432,6 +484,10 @@ npm --prefix frontend run test
 npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
+
+With Docker running, `uv run pytest packaging/docker/test_compose.py` builds the
+image and checks import, container recreation, HEVC playback and undo using
+temporary folders, a separate volume and the small GeoNames fixture.
 
 The Python package lives in `src/geosorter`, the React/TypeScript application lives in
 `frontend`, and the higher-level architecture notes are indexed in [`wiki/index.md`](wiki/index.md).

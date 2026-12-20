@@ -834,6 +834,19 @@ def test_partial_delete_recovers(tmp_path, monkeypatch):
     assert organize.verify_library(cfg).ok == 2
 
 
+@pytest.mark.parametrize(
+    "mounts, expected",
+    [(("11", "11"), True), (("11", "12"), False), ((None, None), False)],
+)
+def test_linux_rename_requires_same_mount(tmp_path, monkeypatch, mounts, expected):
+    inbox, library = tmp_path / "inbox", tmp_path / "library"
+    inbox.mkdir()
+    library.mkdir()
+    monkeypatch.setattr(organize.sys, "platform", "linux")
+    monkeypatch.setattr(organize, "_linux_mount_id", {inbox: mounts[0], library: mounts[1]}.get)
+    assert organize._same_volume(inbox, library) is expected
+
+
 def test_same_volume_uses_rename(tmp_path, monkeypatch):
     # On one volume, organize moves each file by atomic rename: copy_and_verify is
     # never called, no `.partial` is ever staged, and the move records source_deleted

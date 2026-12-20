@@ -1,0 +1,17 @@
+# Only send build inputs. Local configuration, libraries, databases, fixtures,
+# Windows builds and previously built web assets stay on the host.
+**
+!LICENSE
+!README.md
+!pyproject.toml
+!uv.lock
+!src/geosorter/*.py
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/tsconfig*.json
+!frontend/vite.config.ts
+!frontend/public/**
+!frontend/src/**
+!packaging/docker/defaults.toml
+!packaging/docker/serve.py
