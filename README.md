@@ -149,6 +149,25 @@ To require an [admin login](#admin-password-and-network-access) for changes, run
 `docker compose exec geosorter geosorter set-admin-password` and then
 `docker compose restart`. Media and GPS locations remain readable without a login.
 
+### Prebuilt Docker image
+
+The [Docker workflow](.github/workflows/docker.yml) publishes a Linux x86-64
+image to [GitHub Container Registry](https://github.com/hmallen/geosorter/pkgs/container/geosorter)
+on each push to `main`. The workflow summary lists the verified digest for
+each tag. Pull request checks never publish images.
+
+If the package is private, sign in to `ghcr.io` with an account that has read
+access before pulling. To start or update GeoSorter with the same folders
+and state volume, run this command from the repository root.
+
+```sh
+docker compose -f compose.yaml -f compose.ghcr.yaml up --no-build --pull always --wait
+```
+
+This pulls `ghcr.io/hmallen/geosorter:latest` by default. To select a specific
+commit, set `GEOSORTER_TAG=sha-<full-commit-SHA>` in `.env`. The prebuilt image
+uses UID 1000. Keep the local build if you need a custom UID.
+
 ## Install from source
 
 ### Requirements

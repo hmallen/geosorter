@@ -1,0 +1,3 @@
+services:
+  geosorter:
+    image: ghcr.io/hmallen/geosorter:${GEOSORTER_TAG:-latest}
