@@ -1,0 +1,102 @@
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/docker.yml
+      - .dockerignore
+      - Dockerfile
+      - compose.yaml
+      - compose.ghcr.yaml
+      - packaging/docker/**
+      - frontend/**
+      - src/**
+      - tests/fixtures/**
+      - pyproject.toml
+      - uv.lock
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Test Docker Compose
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: '3.13'
+          version: '0.11.30'
+      - run: docker compose -f compose.yaml -f compose.ghcr.yaml config --quiet
+      - run: uv run --locked pytest -q packaging/docker/test_compose.py
+
+  publish:
+    name: Publish to GHCR
+    if: github.event_name == 'push' && github.repository == 'hmallen/geosorter' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-main
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Select image tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/$GITHUB_REPOSITORY"
+          tags="$image:sha-$GITHUB_SHA"
+          # A queued build or rerun of an older commit must not roll back latest.
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$GITHUB_SHA" == "$main_sha" ]]; then
+            tags="$tags,$image:latest"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the Linux image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=GeoSorter DJI media organizer and map browser
+          cache-from: type=gha,scope=geosorter
+          cache-to: type=gha,scope=geosorter,mode=max
+      - name: Verify published tags
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          IFS=, read -ra tags <<< "$TAGS"
+          for tag in "${tags[@]}"; do
+            actual=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
+            if [[ "$actual" != "$DIGEST" ]]; then
+              echo "::error::$tag resolved to $actual, expected $DIGEST"
+              exit 1
+            fi
+            echo "- \`$tag\` → \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+          done
