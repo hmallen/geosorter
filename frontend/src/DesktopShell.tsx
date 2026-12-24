@@ -109,7 +109,7 @@ export default function DesktopShell() {
     : ready ? 'Your library is ready' : step === 0 ? 'A place for every capture' : step === 1 ? 'Choose your folders' : 'Prepare place data'
 
   return <main className="desktop-page">
-    <header className="desktop-brand"><img src="/favicon.svg" alt="" width="28" height="28" />geosorter
+    <header className="desktop-brand"><img src="/brand/geosorter-reverse.svg" alt="" width="28" height="28" />geosorter
       {status && <span>Preview · {status.version}</span>}</header>
     <div className="desktop-content">
       {!settings && !recovery && !closed && !quitBusy && status?.state !== 'closing' && <ol className="desktop-steps" aria-label="Setup progress">

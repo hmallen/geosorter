@@ -206,11 +206,16 @@ def run(config_path=None, *, settings=False, state_dir=None, no_browser=False):
                 controller.request_quit(wait=True)
             on_main(decide)
 
-        icon = Image.new("RGBA", (64, 64), (15, 17, 22, 255))
-        draw = ImageDraw.Draw(icon)
-        draw.ellipse((13, 7, 51, 45), fill="#5eead4")
-        draw.polygon([(17, 34), (47, 34), (32, 59)], fill="#5eead4")
-        draw.ellipse((25, 19, 39, 33), fill="#0f1116")
+        try:
+            with Image.open(Path(__file__).parent / "webui/brand/geosorter.ico") as source:
+                icon = source.copy()
+        except OSError:
+            # A source checkout can still have an older frontend build.
+            icon = Image.new("RGBA", (64, 64), (15, 17, 22, 255))
+            draw = ImageDraw.Draw(icon)
+            draw.ellipse((13, 7, 51, 45), fill="#5eead4")
+            draw.polygon([(17, 34), (47, 34), (32, 59)], fill="#5eead4")
+            draw.ellipse((25, 19, 39, 33), fill="#0f1116")
         tray = pystray.Icon("GeoSorter", icon, "GeoSorter", menu=pystray.Menu(
             pystray.MenuItem("Open GeoSorter", lambda: open_browser(), default=True),
             pystray.MenuItem("Settings & Help", lambda: open_browser("settings")),

@@ -58,7 +58,8 @@ graphify-out/20*/
 # pytest scratch basetemps (never commit — may hold large real media)
 pytmp-*/
 
-# Desktop candidate builds and isolated browser QA (never ship user data).
+# Release builds and isolated browser QA (never ship user data).
 /output/release-build/
 /output/releases/
+/output/linux-releases/
 /output/desktop-qa/

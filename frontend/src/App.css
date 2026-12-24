@@ -47,12 +47,10 @@
   font-size: 13px;
 }
 
-/* Brand wordmark: the one piece of identity in the chrome. The mark reuses the
-   favicon's cyan→green pin gradient so browser tab and app agree on the brand. */
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   padding: 0 4px 0 6px;
   font-family: var(--font-display);
   font-size: 15px;
@@ -60,10 +58,6 @@
   letter-spacing: 0.02em;
   color: var(--text);
   user-select: none;
-}
-
-.brand svg {
-  display: block;
 }
 
 /* Thin vertical rule between functional groups. */

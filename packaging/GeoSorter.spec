@@ -37,5 +37,6 @@ a = Analysis([str(root / 'packaging/entry.py')], pathex=[str(root / 'src')],
              excludes=['pytest', 'IPython', 'matplotlib', 'scipy'], noarchive=False)
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='GeoSorter',
+          icon=str(root / 'src/geosorter/webui/brand/geosorter.ico'),
           version=metadata, console=False, debug=False, strip=False, upx=False)
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='GeoSorter')

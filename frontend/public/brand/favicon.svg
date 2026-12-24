@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="GeoSorter">
+  <title>GeoSorter</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .pin { fill: #F3FFFC }
+      .sun { fill: #FFA51B }
+      .left { fill: #2AD3A9 }
+      .right { fill: #008489 }
+    }
+  </style>
+  <path class="pin" fill="#09253E" d="M13.177 44A52 52 0 0 1 114.823 44L96 96L88 104.539L69.657 122.882A8 8 0 0 1 58.343 122.882L38.5 103.039L25 82Z"/>
+  <circle cx="64" cy="29" r="14.5" class="sun" fill="#FFB924"/>
+  <path class="left" fill="#33DDAF" d="M13.177 44A52 52 0 0 0 27.23 91.77L38.5 103.039C57 97 68 93 68 86.5C68 77 37 79 37 66.5C37 59.5 46 56 62 53C44 47 32 37 13.177 44Z"/>
+  <path class="right" fill="#00878B" d="M114.823 44A52 52 0 0 1 100.77 91.77L88 104.539C90.5 99 92 94.5 92 89.5C92 71 53 74 53 65C53 60 67 57 78 51.5C92 44.5 103 41 114.823 44Z"/>
+</svg>
