@@ -30,7 +30,7 @@ place.
 
 ## Install and run on Windows
 
-**Release status** · The 0.2.3 build is for internal testing until clean
+**Release status** · The 0.2.4 Windows candidate is for internal testing until clean
 Windows acceptance is complete. The project withdrew the 0.2.2 downloads
 while its [FFmpeg source review](docs/ffmpeg-redistribution.md#withdrawn-022) remains
 open. That version also has [known import and undo risks](docs/reviews/2026-12-15/README.md).
@@ -91,11 +91,11 @@ The ZIP is not a self-contained portable library. Updating or uninstalling the
 application preserves your settings, catalog, and media.
 
 See [Windows preview status and release checks](docs/windows-preview-release.md).
-The 0.2.3 candidate uses a source-built FFmpeg and FFprobe. The matching
+The 0.2.4 candidate uses a source-built FFmpeg and FFprobe. The matching
 `GeoSorter-FFmpeg-9.0.1-source.zip` contains the sources, notices and build
 scripts for those two tools. See the [redistribution review](docs/ffmpeg-redistribution.md)
 for the separate status of 0.2.2. Extract application ZIPs into fresh folders.
-The source tree contains the 0.2.3 fixes. Back up your catalog before upgrading.
+This version includes the 0.2.3 fixes. Back up your catalog before upgrading.
 The desktop saves an additional backup before migrating to catalog version 8.
 For a source or CLI upgrade, close GeoSorter and back up the catalog and
 configuration yourself before running the new code.
@@ -110,13 +110,13 @@ to return to the current viewport when the connection is back.
 The native x86-64 build includes the CLI, Python runtime and map UI. It uses
 your system's ExifTool, FFmpeg and ffprobe. The 0.2.3 archive has been tested
 on Ubuntu 22.04 and 24.04. Download **GeoSorter-linux-x64**
-from a successful [Linux release build](https://github.com/hmallen/geosorter/actions/workflows/linux-release.yml)
+from a successful `main` or version tag [Linux release build](https://github.com/hmallen/geosorter/actions/workflows/linux-release.yml)
 and unzip the Actions artifact. In the download directory, verify and extract
-the archive. For version 0.2.3, run
+the archive. For version 0.2.4, run
 
 ```sh
-sha256sum -c GeoSorter-0.2.3-linux-x64.tar.gz.sha256
-tar -xzf GeoSorter-0.2.3-linux-x64.tar.gz
+sha256sum -c GeoSorter-0.2.4-linux-x64.tar.gz.sha256
+tar -xzf GeoSorter-0.2.4-linux-x64.tar.gz
 cd GeoSorter
 ```
 
@@ -127,9 +127,10 @@ to install media tools, set your folders and prepare place data. Launch with
 ### Build the Linux archive
 
 The [workflow](.github/workflows/linux-release.yml) runs on pushes to `main`,
-`v*` tags, relevant pull requests and manual dispatch. A version tag must match
+`v*` tags, pull requests to `main` and manual dispatch. A version tag must match
 `pyproject.toml` and the packaged CLI. The workflow tests the extracted archive
-before uploading it to Actions. Publishing a GitHub Release is a separate step.
+before uploading it to Actions. Pull requests test the archive without uploading it.
+Publishing a GitHub Release is a separate step.
 
 To build from a clean checkout on x86-64 Linux with glibc, install uv,
 Python 3.13, Node.js 24, npm, binutils and the media tools. Then run
@@ -199,7 +200,8 @@ To require an [admin login](#admin-password-and-network-access) for changes, run
 
 The [Docker workflow](.github/workflows/docker.yml) publishes a Linux x86-64
 image to [GitHub Container Registry](https://github.com/hmallen/geosorter/pkgs/container/geosorter)
-on each push to `main`. The workflow summary lists the verified digest for
+after the Linux build, application tests and Compose smoke test pass on `main`.
+The workflow summary lists the verified digest for
 each tag. Pull request checks never publish images.
 
 If the package is private, sign in to `ghcr.io` with an account that has read

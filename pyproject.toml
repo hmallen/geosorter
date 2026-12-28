@@ -1,6 +1,6 @@
 [project]
 name = "geosorter"
-version = "0.2.3"
+version = "0.2.4"
 description = "Organize DJI drone media by location and date with an interactive map."
 readme = "README.md"
 requires-python = ">=3.13"

@@ -14,7 +14,7 @@
       "name": "ffmpeg-source", "version": "9.0.1",
       "file": "GeoSorter-FFmpeg-9.0.1-source.zip",
       "builder": "packaging/ffmpeg/build.py",
-      "sha256": "f6f53152f07dd922892dcf8a090d4140b6c3cbd3201b1a9995c98a70f19fa0ef",
+      "sha256": "0510a4b8e171a9dd4c60c41ff3e8822c153349ce90d03111e04f3322eb1a2c3e",
       "revision": "bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa",
       "scope": "FFmpeg, x264, zlib, nv-codec-headers, notices, build scripts and configuration. No patches."
     },
