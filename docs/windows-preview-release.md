@@ -164,30 +164,29 @@ review and test results](ffmpeg-redistribution.md), the [earlier 0.2.3
 rehearsal](windows-preview-validation-0.2.3.md) and the [historical 0.2.0
 record](windows-preview-validation.md). Earlier results do not certify a new build.
 
-### Keep the signed 0.2.3 files together
+### Pin a signed candidate
 
-Use the [signed candidate at `1115c82`](ffmpeg-redistribution.md#signed-023-candidate)
-for the Windows tests. **Do not tag that build commit.** Its old workflow
-would rebuild the packages. The [candidate pin](../.github/windows-candidates/v0.2.3.json)
-records the full build commit and the SHA-256 of its original `SHA256SUMS.txt`.
-The checksum file covers the other seven assets, including the blank template.
+Version 0.2.4 starts a new review. After downloading and verifying the signed
+candidate, keep the eight unmodified files in a private `candidate/` directory.
+Keep a working copy of `acceptance-template.json` outside that directory as
+`acceptance.json`. Record the full commit of the signing run and the SHA-256
+of the signed `SHA256SUMS.txt` in `.github/windows-candidates/v0.2.4.json`.
+Use the keys `build_commit` and `checksums_sha256`. Commit the pin in a
+separate PR based on the signed revision. Never reuse an earlier pin or
+generate a pin from an unsigned practice kit.
 
-The local folder `output/desktop-qa/0.2.3-1115c82/` holds the original kit,
-the eight assets in `candidate/` and the separate `review-2026-12-17/` folder.
-Use the working `acceptance.json` in that review folder to retain the technical
-source check. Keep the original template in the kit and candidate unchanged.
-Keep the kit, logs, installer inventory and completed record private.
+The [0.2.3 pin](../.github/windows-candidates/v0.2.3.json) is historical.
+Keep its original files and evidence together. Only that version had a
+reviewed development lockfile exception. Its review cannot cover 0.2.4.
 
-From the updated checkout on Windows with Git and PowerShell 7, run these
-local checks. The first verifies the eight files, including both timestamped
-publisher signatures. The second also requires a completed record. It will
-fail until all seven outstanding Windows checks pass. Neither uploads files.
+From the checkout with the new pin, set `$qa` to the private review
+directory. The first check verifies the eight signed files. The second
+requires a completed record for those same files.
 
 ```powershell
-$qa = 'output/desktop-qa/0.2.3-1115c82'
-$record = "$qa/review-2026-12-17/acceptance.json"
-uv run --frozen python packaging/promote_candidate.py check v0.2.3 "$qa/candidate"
-uv run --frozen python packaging/promote_candidate.py check v0.2.3 "$qa/candidate" --evidence $record
+$record = "$qa/acceptance.json"
+uv run --frozen python packaging/promote_candidate.py check v0.2.4 "$qa/candidate"
+uv run --frozen python packaging/promote_candidate.py check v0.2.4 "$qa/candidate" --evidence $record
 ```
 
 ### Stage the accepted files before tagging
@@ -196,16 +195,13 @@ Only after acceptance and authorization to create a draft, use a clean,
 pushed checkout containing the [verification workflow](../.github/workflows/windows-release.yml).
 Record its full `git rev-parse HEAD` as the intended tag target. The signed
 build must be its ancestor. The verifier rejects changes to application and
-build inputs except for the promotion tools, release notes and the exact
-reviewed lockfile. That lockfile updates the development dependency
-`semver` from 6.3.1 to 6.3.2. All 22 production web files built from it
-matched the signed ZIP byte for byte.
+build inputs except for the promotion tools and release notes.
 
 With GitHub CLI authenticated for `hmallen/geosorter`, the maintainer can
 then run this **local draft creation** command once.
 
 ```powershell
-uv run --frozen python packaging/promote_candidate.py stage v0.2.3 "$qa/candidate" --evidence $record
+uv run --frozen python packaging/promote_candidate.py stage v0.2.4 "$qa/candidate" --evidence $record
 ```
 
 Staging refuses an existing tag or release. It checks a private copy of
@@ -216,8 +212,9 @@ the tag, and a decision and digest for each check. Reviewer names and evidence
 stay local. If an upload or check fails, stop and inspect the draft. The
 tool never overwrites assets or deletes a partial draft.
 
-When authorized to tag, use that same target commit. A `v*` tag runs only
-the verifier. It downloads the existing draft, checks its target and receipt,
+When authorized to tag, use that same target commit. On a `v*` tag the Windows
+workflow verifies the existing files. Linux separately builds its archive.
+The Windows verifier downloads the existing draft, checks its target and receipt,
 and independently verifies the asset hashes, sources, manifest and signatures.
 It uses [GitHub's release list](https://docs.github.com/en/rest/releases/releases#list-releases)
 with push access to see drafts. All release API calls on a tag are reads.
@@ -230,8 +227,8 @@ local record, using a fresh download folder.
 
 ```powershell
 $download = Join-Path $env:TEMP ("geosorter-draft-" + [guid]::NewGuid())
-uv run --frozen python packaging/promote_candidate.py download v0.2.3 $download
-uv run --frozen python packaging/promote_candidate.py verify-tag v0.2.3 $download --evidence $record
+uv run --frozen python packaging/promote_candidate.py download v0.2.4 $download
+uv run --frozen python packaging/promote_candidate.py verify-tag v0.2.4 $download --evidence $record
 ```
 
 Stop on any discrepancy. A different build needs a new pin and review.
@@ -261,15 +258,42 @@ $env:PATH = "$tools/exiftool;$tools/ffmpeg/bin;$env:PATH"
 uv run --frozen python packaging/check_windows_bundle.py output/releases --previous $previous
 ```
 
-### Sign the 0.2.3 candidate for internal testing
+### Run Windows CI and internal QA
 
-Dispatch `windows-preview.yml` on `codex/geosorter-0.2.3-fixes` with
-`sign=true`. The optional `media_run_id` reuses a previous run's two
-FFmpeg archives after checking both pinned hashes. Leave it blank for
-two fresh media builds. Review the exact SHA and the successful build
-before approving the `windows-signing` environment as `hmallen`. Keep
-the deployment policy limited to this branch. A manual branch dispatch
-creates no release or tag. Tag verification never runs the signing job.
+Every pull request to `main` runs Linux tests, the Docker Compose smoke test
+and the two Windows checks. Keep `Build and test Linux x86-64`,
+`Test Docker Compose`, `Windows CI` and GitGuardian required on `main`.
+Windows CI fails if either media verification or package testing fails or
+is skipped. PRs check the Windows installer, portable app and kit on the
+runner. Only the pinned FFmpeg pair is uploaded for the Windows job, for
+one day. Changes to the recipe, installer script, dependency pins or license
+invalidate the cache. A cold run rebuilds both archives from the source ZIP
+and compares them before caching. A main push that changes these inputs
+warms the default branch cache. The optional `media_run_id` selects the
+same two pinned archives from a previous run.
+
+For internal testing dispatch `windows-preview.yml` on protected `main`.
+With signing unchecked, the workflow uses the public certificate in
+`WINDOWS_QA_RECIPIENT` to encrypt the complete unsigned QA kit. Download
+`GeoSorter-qa-encrypted` within one day. On the computer that holds the
+matching private transfer key, use a fresh output directory and the
+recipient ID from setup. Compare the resulting ZIP hash with the build log.
+
+```powershell
+gh run download $runId -n GeoSorter-qa-encrypted -D output/release-build
+./packaging/Candidate-Transfer.ps1 -RecipientId $recipientId -EncryptedFile output/release-build/GeoSorter-qa.cms -OutputZip output/release-build/qa.zip
+Get-FileHash output/release-build/qa.zip
+```
+
+### Sign the candidate for internal testing
+
+Dispatch on protected `main` with `sign=true`. The build job seals the tested
+files for the isolated signer using the repository secret `WINDOWS_HANDOFF_KEY`
+(32 random bytes encoded as 64 hex characters). Rotate it only between runs.
+The one-day encrypted handoff is bound to the run ID and commit. Check the
+exact commit and successful tests before approving the `windows-signing`
+environment as `hmallen`. Limit its deployment policy to `main`. Neither
+manual mode creates a release or tag. A tag never starts signing.
 
 The Microsoft Entra application also used for TipTune has a dedicated
 federated credential for `repo:hmallen/geosorter:environment:windows-signing`,
@@ -284,8 +308,9 @@ The bundled third-party tools retain their original bytes.
 The signed files leave the runner only in an encrypted one-day artifact.
 The Windows maintainer uses PowerShell 7.4+ and Git for Windows with OpenSSL 3.
 For first setup or rotation only, run `$recipient = ./packaging/Candidate-Transfer.ps1 -NewRecipient`.
-Set the environment variable `WINDOWS_KIT_RECIPIENT` in GitHub to
-`$recipient.PublicCertificate` and retain `$recipient.RecipientId` locally.
+Set the environment variable `WINDOWS_KIT_RECIPIENT` and the repository
+variable `WINDOWS_QA_RECIPIENT` in GitHub to `$recipient.PublicCertificate`.
+Retain `$recipient.RecipientId` locally.
 Only the creating Windows user can unlock the transfer key stored under
 `%LOCALAPPDATA%\GeoSorterBuild`. This key is separate from Azure signing.
 
@@ -303,8 +328,7 @@ uv run --frozen python packaging/release_evidence.py output/releases --candidate
 
 ### Prepare Windows 11 acceptance
 
-Ordinary unsigned builds upload `GeoSorter-Windows11-QA` separately from release
-assets. For a signed candidate, use the decrypted files above and the pinned
+For a signed candidate, use the decrypted signed files and the pinned
 tools prepared earlier. To create the kit locally, use
 
 ```powershell

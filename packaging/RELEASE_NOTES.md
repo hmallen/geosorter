@@ -1,4 +1,9 @@
-Windows preview candidate for GeoSorter first-run setup.
+GeoSorter 0.2.4 Windows preview candidate
+
+- Export clips from a flight and manage the video markers used to select them.
+- The Windows application and web interface use the new GeoSorter branding.
+- Version 0.2.4 includes the earlier 0.2.3 fixes below. Acceptance applies to the
+  specific 0.2.4 binaries under review.
 
 - Version 0.2.3 protects uploads, retries and undo from changed files and occupied
   paths. Interrupted groups keep their original metadata and sidecars. Rescan

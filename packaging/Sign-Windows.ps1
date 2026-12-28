@@ -9,7 +9,8 @@ $ErrorActionPreference = 'Stop'
 
 if ($env:GITHUB_REPOSITORY -cne 'hmallen/geosorter' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
-    $env:GITHUB_REF -cne 'refs/heads/codex/geosorter-0.2.3-fixes') {
+    $env:GITHUB_REF -cne 'refs/heads/main' -or
+    $env:GITHUB_REF_PROTECTED -cne 'true') {
     throw 'Signing is restricted to the GeoSorter candidate workflow.'
 }
 foreach ($name in 'AZURE_CLIENT_ID','AZURE_TENANT_ID','WINDOWS_SIGNING_CERT_SUBJECT',

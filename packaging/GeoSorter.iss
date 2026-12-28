@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.3"
+  #error Pass /DAppVersion from the GeoSorter release builder
 #endif
 #ifndef BundleDir
   #define BundleDir "..\output\release-build\dist\GeoSorter"

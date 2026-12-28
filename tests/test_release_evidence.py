@@ -298,12 +298,17 @@ def test_release_target_allows_reviewed_lock_but_no_app_drift(promotion):
         tool.release_target(tag, tagged=True)
 
 
-def test_only_the_verifier_runs_on_tags():
+def test_only_the_windows_verifier_handles_windows_tags():
     workflows = SCRIPT.parents[1] / ".github/workflows"
     preview = (workflows / "windows-preview.yml").read_text()
     tagged = (workflows / "windows-release.yml").read_text()
-    assert "  push:" not in preview and "gh release create" not in preview
-    assert preview.count("github.ref_type != 'tag'") == 2
+    assert "tags:" not in preview and "gh release create" not in preview
+    assert "  push:\n    branches: [main]" in preview
+    assert "github.event_name != 'push'" in preview
+    assert "github.ref == 'refs/heads/main' && github.ref_protected" in preview
+    assert "environment: windows-signing" in preview and preview.count("id-token: write") == 1
+    assert "path: output/releases/" not in preview and "path: output/desktop-qa/" not in preview
+    assert "GeoSorter-qa.cms" in preview and "unsigned.aes" in preview
     assert "tags: ['v*']" in tagged and "promote_candidate.py verify-tag" in tagged
     assert "promote_candidate.py download" in tagged
     for forbidden in ("build_release.py", "sign_candidate.py", "gh release", "upload-artifact", "id-token:", " stage "):
