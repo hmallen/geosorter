@@ -7,20 +7,6 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
-    paths:
-      - .github/workflows/linux-release.yml
-      - packaging/linux/**
-      - packaging/build_linux_release.py
-      - packaging/build_release.py
-      - packaging/dependencies.json
-      - packaging/hook-pycparser.py
-      - packaging/release_evidence.py
-      - frontend/**
-      - src/**
-      - tests/**
-      - pyproject.toml
-      - uv.lock
-      - LICENSE
 
 permissions:
   contents: read
@@ -39,7 +25,7 @@ jobs:
         with:
           python-version: '3.13'
           version: '0.11.30'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
@@ -54,9 +40,22 @@ jobs:
         run: uv run --locked --group release pytest -q tests packaging/linux/test_bundle.py
       - name: Test the web interface
         run: npm --prefix frontend run test
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - run: npm --prefix frontend run lint
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: GeoSorter-linux-x64
           path: output/linux-releases/GeoSorter-*-linux-x64.tar.gz*
           compression-level: 0
           if-no-files-found: error
+
+  docker:
+    name: Container
+    needs: build
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'hmallen/geosorter' && !github.event.deleted
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml

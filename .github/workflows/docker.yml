@@ -1,22 +1,10 @@
 name: Docker image
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
-    paths:
-      - .github/workflows/docker.yml
-      - .dockerignore
-      - Dockerfile
-      - compose.yaml
-      - compose.ghcr.yaml
-      - packaging/docker/**
-      - frontend/**
-      - src/**
-      - tests/fixtures/**
-      - pyproject.toml
-      - uv.lock
+  # Linux CI calls this on main only after the application and archive pass.
+  workflow_call:
 
 permissions:
   contents: read
@@ -24,7 +12,6 @@ permissions:
 jobs:
   smoke:
     name: Test Docker Compose
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -40,7 +27,10 @@ jobs:
 
   publish:
     name: Publish to GHCR
-    if: github.event_name == 'push' && github.repository == 'hmallen/geosorter' && !github.event.deleted
+    needs: smoke
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'hmallen/geosorter' && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
