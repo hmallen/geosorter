@@ -1,4 +1,11 @@
-# geosorter
+<h1>
+  <a href="docs/brand/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/geosorter-logo-reverse.svg">
+      <img src="docs/brand/geosorter-logo.svg" alt="geosorter" width="332">
+    </picture>
+  </a>
+</h1>
 
 geosorter is a local-first DJI media organizer and browser. It extracts capture
 metadata, resolves each capture to a place and local date, moves related files as a
@@ -44,7 +51,8 @@ Preview packages come in two forms:
 
 GeoSorter starts its local server and opens your default browser automatically.
 The desktop launcher currently supports Windows only. You can also run the web
-server with [Docker Compose](#run-with-docker-compose) or [from source](#install-from-source).
+server with the [Linux build](#install-and-run-on-linux), with
+[Docker Compose](#run-with-docker-compose) or [from source](#install-from-source).
 
 ### First launch
 
@@ -96,6 +104,44 @@ The map uses CARTO Dark Matter by default and Esri World Imagery for satellite
 view. These backgrounds need an internet connection. If the map is unavailable,
 the file list shows all local captures that match your filters. Choose **Retry map**
 to return to the current viewport when the connection is back.
+
+## Install and run on Linux
+
+The native x86-64 build includes the CLI, Python runtime and map UI. It uses
+your system's ExifTool, FFmpeg and ffprobe. The 0.2.3 archive has been tested
+on Ubuntu 22.04 and 24.04. Download **GeoSorter-linux-x64**
+from a successful [Linux release build](https://github.com/hmallen/geosorter/actions/workflows/linux-release.yml)
+and unzip the Actions artifact. In the download directory, verify and extract
+the archive. For version 0.2.3, run
+
+```sh
+sha256sum -c GeoSorter-0.2.3-linux-x64.tar.gz.sha256
+tar -xzf GeoSorter-0.2.3-linux-x64.tar.gz
+cd GeoSorter
+```
+
+Follow the included [Linux setup instructions](packaging/linux/README.md)
+to install media tools, set your folders and prepare place data. Launch with
+`./geosorter serve` and open [http://127.0.0.1:8000](http://127.0.0.1:8000).
+
+### Build the Linux archive
+
+The [workflow](.github/workflows/linux-release.yml) runs on pushes to `main`,
+`v*` tags, relevant pull requests and manual dispatch. A version tag must match
+`pyproject.toml` and the packaged CLI. The workflow tests the extracted archive
+before uploading it to Actions. Publishing a GitHub Release is a separate step.
+
+To build from a clean checkout on x86-64 Linux with glibc, install uv,
+Python 3.13, Node.js 24, npm, binutils and the media tools. Then run
+
+```sh
+uv run --locked --python 3.13 --group release python packaging/build_linux_release.py
+uv run --locked --python 3.13 --group release pytest -q tests packaging/linux/test_bundle.py
+npm --prefix frontend run test
+```
+
+The archive and checksum are in `output/linux-releases/`. The smoke test uses
+copies of the offline fixtures and a temporary catalog.
 
 ## Run with Docker Compose
 

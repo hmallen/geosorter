@@ -17,10 +17,8 @@
   --text: #e6e9ef;
   --text-muted: #9aa3b2;
   --border: #323a4a;
-  /* Brand teal, pulled from the favicon mark (teal ground, cyan→green pin) — the
-     previous #1978c8 blue matched nothing in the brand. Solid fills carry white
-     text (contrast ≥ 4.5:1); --accent-text is the readable variant for teal TEXT
-     or thin strokes on dark surfaces, where the fill teal would be too dim. */
+  /* Solid teal fills carry white text (contrast ≥ 4.5:1).
+     Use --accent-text for teal text or thin strokes on dark surfaces. */
   --accent: #0f766e;
   --accent-hover: #0d8a80;
   --accent-text: #5eead4;
