@@ -30,8 +30,9 @@ place.
 
 ## Install and run on Windows
 
-**Release status** · The 0.2.4 Windows candidate is for internal testing until clean
-Windows acceptance is complete. The project withdrew the 0.2.2 downloads
+**[GeoSorter 0.2.4 pre-release](https://github.com/hmallen/geosorter/releases/tag/v0.2.4)** includes the signed Windows installer and ZIP. Clean Windows 11
+acceptance is incomplete. Read the seven untested scenarios in the release notes
+and test with copies of your media. The project withdrew the 0.2.2 downloads
 while its [FFmpeg source review](docs/ffmpeg-redistribution.md#withdrawn-022) remains
 open. That version also has [known import and undo risks](docs/reviews/2026-12-15/README.md).
 Keep independent copies of your originals.
@@ -91,7 +92,7 @@ The ZIP is not a self-contained portable library. Updating or uninstalling the
 application preserves your settings, catalog, and media.
 
 See [Windows preview status and release checks](docs/windows-preview-release.md).
-The 0.2.4 candidate uses a source-built FFmpeg and FFprobe. The matching
+The 0.2.4 pre-release uses a source-built FFmpeg and FFprobe. The matching
 `GeoSorter-FFmpeg-9.0.1-source.zip` contains the sources, notices and build
 scripts for those two tools. See the [redistribution review](docs/ffmpeg-redistribution.md)
 for the separate status of 0.2.2. Extract application ZIPs into fresh folders.
@@ -109,10 +110,9 @@ to return to the current viewport when the connection is back.
 
 The native x86-64 build includes the CLI, Python runtime and map UI. It uses
 your system's ExifTool, FFmpeg and ffprobe. The 0.2.3 archive has been tested
-on Ubuntu 22.04 and 24.04. Download **GeoSorter-linux-x64**
-from a successful `main` or version tag [Linux release build](https://github.com/hmallen/geosorter/actions/workflows/linux-release.yml)
-and unzip the Actions artifact. In the download directory, verify and extract
-the archive. For version 0.2.4, run
+on Ubuntu 22.04 and 24.04. Download the Linux `.tar.gz` archive and the matching
+`.sha256` file from the [0.2.4 pre-release](https://github.com/hmallen/geosorter/releases/tag/v0.2.4).
+In the download directory, verify and extract the archive.
 
 ```sh
 sha256sum -c GeoSorter-0.2.4-linux-x64.tar.gz.sha256

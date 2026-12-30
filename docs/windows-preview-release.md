@@ -164,6 +164,19 @@ review and test results](ffmpeg-redistribution.md), the [earlier 0.2.3
 rehearsal](windows-preview-validation-0.2.3.md) and the [historical 0.2.0
 record](windows-preview-validation.md). Earlier results do not certify a new build.
 
+### Public pre-release 0.2.4
+
+This single pre-release combines the signed Windows files and the Linux
+archive from commit [691dce5](https://github.com/hmallen/geosorter/commit/691dce5d52fae58aaa9316ccb444944432da3eb0).
+The maintainer authorized disclosure of seven **UNTESTED** scenarios because
+no clean Windows 11 snapshot was available. See [release notes](../packaging/RELEASE_NOTES.md)
+for the full list. The regular distribution check still requires every row
+to pass. The promotion tool recognizes this exception only for the exact tag,
+revision, Windows checksum digest and Linux archive digest. It checks the
+matching source review, verifies both signatures and requires an unpublished
+prerelease with the testing disclosure before tag verification. A rebuilt
+candidate or different version receives no exception.
+
 ### Pin a signed candidate
 
 Version 0.2.4 starts a new review. After downloading and verifying the signed
@@ -171,7 +184,10 @@ candidate, keep the eight unmodified files in a private `candidate/` directory.
 Keep a working copy of `acceptance-template.json` outside that directory as
 `acceptance.json`. Record the full commit of the signing run and the SHA-256
 of the signed `SHA256SUMS.txt` in `.github/windows-candidates/v0.2.4.json`.
-Use the keys `build_commit` and `checksums_sha256`. Commit the pin in a
+Use the keys `build_commit` and `checksums_sha256`. For a combined release,
+also pin `linux_sha256` to the native archive digest. Keep the matching Linux
+archive and checksum in `$linux`, separate from the Windows files. Verify the
+Linux manifest names the same version and build commit. Commit the pin in a
 separate PR based on the signed revision. Never reuse an earlier pin or
 generate a pin from an unsigned practice kit.
 
@@ -186,7 +202,7 @@ requires a completed record for those same files.
 ```powershell
 $record = "$qa/acceptance.json"
 uv run --frozen python packaging/promote_candidate.py check v0.2.4 "$qa/candidate"
-uv run --frozen python packaging/promote_candidate.py check v0.2.4 "$qa/candidate" --evidence $record
+uv run --frozen python packaging/promote_candidate.py check v0.2.4 "$qa/candidate" --evidence $record --linux-dir $linux
 ```
 
 ### Stage the accepted files before tagging
@@ -201,11 +217,11 @@ With GitHub CLI authenticated for `hmallen/geosorter`, the maintainer can
 then run this **local draft creation** command once.
 
 ```powershell
-uv run --frozen python packaging/promote_candidate.py stage v0.2.4 "$qa/candidate" --evidence $record
+uv run --frozen python packaging/promote_candidate.py stage v0.2.4 "$qa/candidate" --evidence $record --linux-dir $linux
 ```
 
 Staging refuses an existing tag or release. It checks a private copy of
-the eight files and the complete record, uploads those files to an unpublished
+the eight Windows files, the two pinned Linux files and the review record. It uploads the ten assets to an unpublished
 prerelease draft and downloads them again for comparison. Keep the acceptance
 comment in the draft notes intact. It records both commits, the checksum pin,
 the tag, and a decision and digest for each check. Reviewer names and evidence
@@ -213,7 +229,8 @@ stay local. If an upload or check fails, stop and inspect the draft. The
 tool never overwrites assets or deletes a partial draft.
 
 When authorized to tag, use that same target commit. On a `v*` tag the Windows
-workflow verifies the existing files. Linux separately builds its archive.
+workflow verifies the existing files. The separate Linux tag build is a fresh
+test run. Keep the pinned archive from the same commit as the signed app.
 The Windows verifier downloads the existing draft, checks its target and receipt,
 and independently verifies the asset hashes, sources, manifest and signatures.
 It uses [GitHub's release list](https://docs.github.com/en/rest/releases/releases#list-releases)

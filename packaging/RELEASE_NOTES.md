@@ -1,40 +1,46 @@
-GeoSorter 0.2.4 Windows preview candidate
+GeoSorter organizes DJI photos and videos by place and local date, keeps related files together, and lets you browse the library on a map. This preview adds flight clip export and marker editing. It also improves import recovery and undo, keeps the file list available when the map fails, and updates the desktop and web interface.
 
-- Export clips from a flight and manage the video markers used to select them.
-- The Windows application and web interface use the new GeoSorter branding.
-- Version 0.2.4 includes the earlier 0.2.3 fixes below. Acceptance applies to the
-  specific 0.2.4 binaries under review.
+**Back up the catalog, configuration, and original media before upgrading.** This version migrates the catalog to schema 8. Start with copies of your media. An import moves files into the organized library.
 
-- Version 0.2.3 protects uploads, retries and undo from changed files and occupied
-  paths. Interrupted groups keep their original metadata and sidecars. Rescan
-  checks the library identity, accepted repairs retain the original backup, and
-  the file list remains available when the map cannot load.
-- Repair hides Delete when a missing tool or an I/O problem prevents a reliable
-  diagnosis. Windows can also quit after the browser cancels video requests.
-- This version upgrades the catalog to schema 8. Keep the pre-upgrade backup
-  when switching between versions.
-- Version 0.2.2 shows when detailed places are installed and prevents repeat
-  downloads. Existing detailed-place databases are recognized without downloading
-  again, including after restarting GeoSorter or installing another optional tool.
-- Version 0.2.1 fixes video-repair downloads on fresh Windows installations by
-  loading the bundled trusted certificates alongside the Windows certificate store.
-- Open GeoSorter from the Start Menu or extract the ZIP and run GeoSorter.exe.
-- Choose separate incoming and organized-library folders, then prepare city data.
-- Setup never imports media automatically. Use Review inbox when ready.
-- Settings & Help includes optional detailed place data, Hugin setup, video repair,
-  connection checks, diagnostics, and a link to releases.
-- Closing the browser leaves GeoSorter running. Use Quit GeoSorter or the tray icon.
-- Upgrading and uninstalling keep your catalog, annotations, settings, and media.
-- The ZIP uses the same per-user application data as the installer.
+## Downloads
 
-### FFmpeg source and notices
+| Platform | What to download |
+| --- | --- |
+| Windows x64 | Run `GeoSorter-0.2.4-windows-x64-Setup.exe` or extract `GeoSorter-0.2.4-windows-x64.zip` into a fresh folder and run `GeoSorter.exe`. The application and installer are signed. |
+| Linux x86-64 | Download `GeoSorter-0.2.4-linux-x64.tar.gz` and its `.sha256` file. Install ExifTool, FFmpeg, and ffprobe separately. |
+| Source | GitHub provides the GeoSorter source archives below. The Windows media tools have separate source downloads listed below. |
 
-This preview includes FFmpeg and FFprobe 9.0.1-geosorter under GPL version 3
-or later. The matching **GeoSorter-FFmpeg-9.0.1-source.zip** is in the assets
-of this release, next to the installer and application ZIP. It contains the
-source archives, build scripts, configuration and license notices. Verify it
-with the included SHA256SUMS.txt. For ExifTool use Image-ExifTool-13.59.tar.gz.
-Extract the application ZIP into a fresh folder when upgrading.
+On Windows, open GeoSorter, choose separate incoming and organized folders, then prepare the place data. Review the inbox before importing. Use **Quit GeoSorter** or the tray icon when finished.
 
-This candidate requires clean-machine acceptance and review of its
-exact files before sharing. See docs/windows-preview-release.md.
+On Linux, run these commands from the download directory.
+
+```sh
+sha256sum -c GeoSorter-0.2.4-linux-x64.tar.gz.sha256
+tar -xzf GeoSorter-0.2.4-linux-x64.tar.gz
+cd GeoSorter
+./geosorter init-config
+```
+
+Set separate inbox and library paths in the generated configuration. Run `./geosorter bootstrap`, then `./geosorter serve` and open [the local interface](http://127.0.0.1:8000). See [Linux setup](https://github.com/hmallen/geosorter/blob/v0.2.4/packaging/linux/README.md) for details.
+
+## Windows testing limits
+
+**Untested on clean Windows 11 systems**
+
+No clean Windows 11 machine was available for this pre-release. These seven scenarios remain untested on the signed packages in that environment.
+
+- Fresh installation as a standard user
+- First run from the extracted ZIP
+- Upgrade from an existing installation
+- Installer behavior while the application is running
+- Uninstall and reinstall with existing user data
+- Native file dialogs and system tray controls
+- H.264 and HEVC playback, seeking, fullscreen, and offline browsing
+
+[Automated Windows checks](https://github.com/hmallen/geosorter/actions/runs/52712921784) covered the build, a disposable catalog upgrade, playback requests, reopening, and undo. Clean-machine acceptance remains pending. Please report problems in [GitHub Issues](https://github.com/hmallen/geosorter/issues) and omit personal paths and location data.
+
+## Checksums and media tool sources
+
+Use `SHA256SUMS.txt` to verify the Windows downloads and their accompanying files. The Linux archive has its own checksum. The included `acceptance-template.json` is a blank test form.
+
+The Windows packages include FFmpeg and FFprobe 9.0.1-geosorter under GPL version 3 or later. Download `GeoSorter-FFmpeg-9.0.1-source.zip` for the matching upstream sources, build scripts, configuration, and notices. Download `Image-ExifTool-13.59.tar.gz` for the matching ExifTool source.
