@@ -1,6 +1,8 @@
 """Offline fixtures for draft integrity and the subsequent distribution check."""
 
 import hashlib
+import io
+import tarfile
 import importlib.util
 import json
 import zipfile
@@ -162,7 +164,8 @@ def promotion(draft, monkeypatch):
             assert cmd[cmd.index("--target") + 1] == target
             assert b"private" not in input and b"Source download instructions" in input
             assets = []
-            for key, path in enumerate(map(Path, cmd[-8:]), 1):
+            files = cmd[cmd.index("--notes-file") + 2:]
+            for key, path in enumerate(map(Path, files), 1):
                 uploads[key] = path.read_bytes()
                 assets.append({"name": path.name, "id": key, "state": "uploaded",
                                "digest": "sha256:" + sha(uploads[key])})
@@ -199,6 +202,93 @@ def test_stage_and_verify_tag_use_only_the_eight_signed_files(promotion):
     with pytest.raises(ValueError, match="not be replaced"):
         p.tool.stage(p.directory, p.evidence, *p.args)
     assert p.calls.count("create draft") == 1
+
+
+def linux_pair(p, commit=None):
+    tag, _, pin = p.args
+    folder = p.output.parent / "native"
+    folder.mkdir()
+    archive = folder / f"GeoSorter-{tag[1:]}-linux-x64.tar.gz"
+    item = tarfile.TarInfo("GeoSorter/release-manifest.json")
+    contents = json.dumps({"git_commit": commit or pin["build_commit"],
+                           "version": tag[1:], "platform": "linux-x64"}).encode()
+    item.size = len(contents)
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.addfile(item, io.BytesIO(contents))
+    pin["linux_sha256"] = sha(archive.read_bytes())
+    (folder / (archive.name + ".sha256")).write_bytes(
+        f"{pin['linux_sha256']}  {archive.name}\n".encode("ascii"))
+    return folder, archive
+
+
+def test_combined_release_verifies_exact_linux_pair_and_preserves_windows_set(promotion):
+    p = promotion
+    folder, archive = linux_pair(p)
+    (folder / "private.log").write_text("never upload")
+    p.tool.stage(p.directory, p.evidence, *p.args, linux_dir=folder)
+    assert len(p.drafts[0]["assets"]) == 10
+    p.tool.download(p.output, *p.args)
+    p.tool.verify_download(p.output, *p.args, evidence=p.evidence)
+    assert len(list((p.output / "assets").iterdir())) == 8
+    assert {f.name for f in (p.output / "linux").iterdir()} == {archive.name, archive.name + ".sha256"}
+    (p.output / "linux" / archive.name).write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="Wrong Linux"):
+        p.tool.verify_download(p.output, *p.args)
+    p.drafts[0]["assets"].pop()
+    with pytest.raises(ValueError, match="asset set"):
+        p.tool.download(p.output.parent / "redownload", *p.args)
+
+
+@pytest.mark.parametrize("problem", ["commit", "checksum", "archive", "directory"])
+def test_linux_mismatch_blocks_combined_draft(promotion, problem):
+    p = promotion
+    folder, archive = linux_pair(p, "f" * 40 if problem == "commit" else None)
+    if problem == "checksum":
+        (folder / (archive.name + ".sha256")).write_bytes(b"wrong name")
+    if problem == "archive":
+        archive.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Linux|linux-dir"):
+        p.tool.stage(p.directory, p.evidence, *p.args, linux_dir=None if problem == "directory" else folder)
+    assert not p.drafts
+
+
+def test_prerelease_exception_binds_each_pin_and_discloses_missing_tests(promotion, monkeypatch):
+    p = promotion
+    tag, _, pin = p.args
+    folder, _ = linux_pair(p)
+    assert not p.tool.untested_checks(tag, pin)
+    monkeypatch.setattr(p.tool, "PREVIEW_024", (
+        tag, pin["build_commit"], pin["checksums_sha256"], pin["linux_sha256"]))
+    for key in ("build_commit", "checksums_sha256", "linux_sha256"):
+        assert not p.tool.untested_checks(tag, {**pin, key: "0" * len(pin[key])})
+    assert not p.tool.untested_checks("v1.2.4", pin)
+    assert len(p.tool.untested_checks(tag, pin)) == 7
+    review = json.loads(p.evidence.read_bytes())
+    for name in p.tool.UNTESTED_024:
+        review["checks"][name] = {"status": "UNTESTED", "reviewer": "", "evidence": "No clean VM"}
+    p.evidence.write_text(json.dumps(review))
+    with pytest.raises(ValueError, match="disclosure"):
+        p.tool.stage(p.directory, p.evidence, *p.args, linux_dir=folder)
+    assert not p.drafts
+    with (p.tool.ROOT / "packaging/RELEASE_NOTES.md").open("a") as notes:
+        notes.write("\n" + p.tool.DISCLOSURE)
+    p.tool.stage(p.directory, p.evidence, *p.args, linux_dir=folder)
+    draft = p.drafts[0]
+    assert draft["prerelease"] and draft["body"].count("UNTESTED") == 7
+    p.tool.download(p.output, *p.args)
+    p.tool.verify_download(p.output, *p.args, evidence=p.evidence)
+    body = draft["body"]
+    for forged in (body.replace(p.tool.DISCLOSURE, ""), body.replace("UNTESTED", "PASS", 1),
+                   body.replace("PASS", "UNTESTED", 1)):
+        draft["body"] = forged
+        with pytest.raises(ValueError):
+            p.tool.download(p.output.parent / "forged", *p.args)
+    with pytest.raises(ValueError, match="Missing acceptance"):
+        release.check_distribution(p.directory, p.evidence, commit=pin["build_commit"])
+    review["checks"]["corresponding_source_review"]["status"] = "UNTESTED"
+    p.evidence.write_text(json.dumps(review))
+    with pytest.raises(ValueError, match="corresponding_source_review"):
+        p.tool.check_review(p.directory, p.evidence, tag, pin)
 
 
 def test_promotion_refuses_pending_and_even_a_self_consistent_rebuild(promotion):
